@@ -1,0 +1,395 @@
+
+XTRA / GPS hardware acceptance checks
+=====================================
+
+Build: platformio run
+No automated hardware tests are currently configured.
+
+Wi-Fi profiles are configured in the Git-ignored file
+include/wifi_credentials.local.h. Add one {"SSID", "password"} entry per
+access point to WIFI_ACCESS_POINTS. The firmware tries the configured profiles
+within a shared 10-second connection budget. New sensor logs use
+/moordaten_v4.csv; its Event column records sensor failures and recovery.
+
+1. Boot with working WLAN and Internet. Verify NTP succeeds, followed by
+	"XTRA: ... Bytes im internen Flash gespeichert" (or a current cache).
+2. With the GNSS antenna outdoors, verify serial output reports the XTRA
+	copy, validity and enable result. An unsupported modem command must
+	leave ordinary GNSS acquisition available rather than abort setup.
+3. Verify a successful position fix appears at the lower left of the LCD
+	as decimal latitude/longitude with five decimal places and its age.
+	A position-only search must preserve the NTP time source.
+4. With NTP available and no stored GNSS position, verify the live view,
+	sensor polling and SD logging start without waiting for GNSS. The initial
+	position-only search should begin in the background about one minute later.
+	Without satellite reception, setup must continue and no position is invented.
+5. Boot without WLAN. Connection attempts must stop after 10 seconds;
+	ordinary GNSS and SD logging must still work. A cache requires a
+	trustworthy retained UTC clock before it can be injected offline.
+6. During operation, verify unavailable WLAN is retried at most hourly,
+	while measurements, LCD updates and SD writes continue. Downloads
+	occur only when cached data is at least 24 hours old. Truncated HTTP
+	responses must not replace the previous cache.
+7. Verify a later NTP success changes the displayed time source to NTP
+	without changing the configured German local timezone.
+8. Leave the station running for 60 minutes after startup. Verify the
+	hourly GPS search starts without pausing measurements or SD writes.
+	During the search, the LCD must show the search status. A new valid
+	fix must update coordinates and reset the displayed age. Without a
+	new fix, retain the previous coordinates and their original age.
+	Verify modem/antenna power is turned off after success or timeout,
+	the time source remains unchanged, and the next attempt occurs only
+	after another 60 minutes (also after a failed modem start).
+9. Configure two access points, make the first unavailable, and verify
+   connection through the next profile within the shared 10-second budget.
+10. Verify /moordaten_v4.csv has the Event column and records sensor
+    communication/start failures, a 20-second measurement timeout, and
+    recovery after a successful restart. Existing v3 data must remain intact.
+11. Connect the TCA9548A upstream to GPIO43/44 at 3.3 V. Put the FT6336U
+	on channel 0 and the SCD41 on channel 1. Verify the boot log detects the
+	multiplexer and SCD41 measurements continue. Touch the panel and verify
+	serial logs report one touch-down with raw coordinates and one release.
+12. Leave the live display untouched for five minutes. Verify the panel sleeps
+	and the backlight turns off while sensor logging continues. Touch it and
+	verify the display wakes, redraws the live view, and sleeps again only after
+	another five minutes without touch.
+13. On a card with no /moordaten_v4.csv, verify boot creates the file and its
+	header without an `open(): ... does not exist` error. Existing v3 data must
+	remain unchanged.
+
+Implementation notes
+--------------------
+- The background task uses ESP32 WLAN only, never modem HTTP/PDP.
+- The vendor's documented source is plain HTTP, not authenticated TLS:
+  http://iot2.xtracloud.net/xtra3gr_72h.bin
+  Length/type checks do not provide cryptographic authenticity.
+- Cache storage uses LittleFS in the internal filesystem partition, not
+  the microSD. On mount failure, LittleFS initializes/formats that internal
+  partition. Do not share that partition with unrelated filesystem data.
+- A download is reused for 24 hours and rejected for import after 72 hours.
+  The modem additionally checks the embedded XTRA validity period.
+- Imports use /customer/Xtra3.bin (CFS index 3), 2048-byte write blocks,
+  a size check, CGNSCPY and CGNSXTRA. New background downloads are applied
+  at the next GNSS start, not while the modem is powered down.
+- Position is acquired at startup and every 60 minutes, also with a valid
+	NTP/RTC clock. Each satellite search is limited to 30 seconds. The
+	hourly worker never changes the clock or time source. The main loop
+	handles its PMU requests and receives valid positions through queues;
+	the worker owns the modem UART while the sensor and SD continue.
+	The displayed position is the last fix, not continuous live tracking.
+- The documented transfer and GNSS commands still need validation on the
+  installed SIM7080G firmware. A successful build is not a hardware test.
+
+OpenSCAD: Bodenkammer und Gehaeuse
+================================
+
+Entwurf: ../docs/moorsensor_gehaeuse.scad
+Projektstand und Entscheidungen: ../docs/PROJEKTJOURNAL.md
+
+Stand 2026-11-01: Schulprojekt mit unten offener Bodenkammer auf einem
+druckbaren Bodenring. Elektronik befindet sich im Rohr ueber dem Kammerdach.
+SCD41 und ein BME280 sitzen auf dem Kammer-Sensortraeger; ein zweiter BME280
+gehoert in die belueftete Aussenhaube auf dem Elektronikdeckel. Diese BME280-
+Positionen sind mechanisch vorgesehen, nicht neu in der Firmware implementiert.
+Bodenfeuchte- und Temperaturfuehler werden innerhalb des Rings in den Boden
+gefuehrt; keine zusaetzlichen offenen Luftloecher durch die Kammer bohren.
+
+Die Haube ist abnehmbar. Ein druckbarer Stopfen verschliesst die 18-mm-Oeffnung
+im Dach. Zum Spuelen Stopfen entfernen und bei Bedarf die Haube abheben;
+ein einzelnes kleines Loch garantiert keinen schnellen Luftaustausch.
+Keine Motoren, Pumpen oder automatische Kammerzyklen implementiert.
+
+Geometriepruefung (kein Firmware-Build erforderlich)
+--------------------------------------------------
+Im Projektverzeichnis mit PowerShell:
+
+	 & .\test\check_enclosure.ps1
+
+Alternativer Programmpfad:
+
+	 & .\test\check_enclosure.ps1 -OpenScad 'C:\Pfad\zu\openscad.com'
+
+Der Prueflauf verwendet OpenSCAD 2026.10.27 mit dem Manifold-Backend und
+--hardwarnings. Er erzeugt binaere STL-Dateien und JSON-Statistiken im
+Windows-Temp-Verzeichnis (moorsensor_check_<teil>.stl/.json), nicht im Projekt.
+Er kontrolliert fuer 22 Einzelteile inklusive Dachprobe: zusammenhaengendes geschlossenes
+Dreiecksnetz, Z-Unterkante 0 und maximal 250 x 250 x 250 mm Druckraum.
+Vier Negativtests muessen die alte Deckelschraubenposition auf der Dichtung
+(top_cap_mount_offset_x=30.5) und den alten inneren Rohr-Lochkreis
+(electronics_shell_mount_bolt_radius=24), einen zu kleinen Flansch
+(electronics_shell_flange_diameter=79) sowie zu tiefe Sensorstuetzenbohrungen
+(soil_chamber_sensor_post_pilot_depth=12) durch SCAD-Assertions abweisen.
+Der Flanschtest kontrolliert auch den verstaendlichen Fehlertext. Aus dem
+OpenSCAD-Parameterexport werden Customizer-Gruppen und versteckte berechnete
+Hilfswerte geprueft.
+Elf zusaetzliche Freiraumchecks pruefen die Klappe bei 0/30/60/90/110 Grad,
+Platinentraeger gegen Rohr und Platinenhuelle, Display-Modulhuelle gegen
+Rahmen, Deckel gegen Haube und BME280 sowie Mastaufnahme gegen Rohr.
+Die Checks verwenden eine definierte Pruefgeometrie; gewollte Auflagekontakte
+werden mit 0,05 mm Abstand ausgegrenzt. Das sind Volumenkollisionschecks
+an den modellierten Huellen, keine kontinuierliche Bewegungs- oder reale
+Montage-/Drucktoleranzpruefung. Pruefschalter sind im Customizer verborgen.
+Auch die Montage wird gerendert; sie enthaelt mehrere separate Bauteile
+und ist keine gemeinsame Druckdatei. Die Klappe wird fuer den Druck immer
+geschlossen ausgerichtet, auch bei abweichendem Vorschauwinkel.
+
+Ergebnis 2026-10-31: alle 21 Einzelteile und Montage erfolgreich; jedes
+Einzelteil ein geschlossenes zusammenhaengendes STL-Netz. Gesamtansicht und
+offene Montageansicht als PNG erzeugt und visuell kontrolliert. Kein Slicer-,
+Druck-, Gasdichtheits- oder Hardwaretest. Ein zusaetzlicher CGAL-Gegencheck
+wurde nach Ueberschreiten von 30 Sekunden abgebrochen, nicht als bestanden
+gewertet. Fuer diese Version das schnelle Manifold-Backend verwenden.
+
+Ergebnis 2026-11-01: nach Stuetzerverstaerkung und Parameterumbenennung alle
+22 Einzelteile und Montage erfolgreich, jeweils ein geschlossenes
+zusammenhaengendes Einzelteil-Netz, Z=0 und Standarddruckraum eingehalten.
+Vier Negativtests und Customizer-Gruppen bestanden. Nutzer meldete einen
+ASA-Probedruck der alten Kammer: Sensorstuetzen brachen bei staerkerem
+Anfassen. Exakte Bruchstelle und Druckparameter sind nicht untersucht;
+die verstaerkte Variante ist noch nicht gedruckt oder auf Festigkeit getestet.
+
+Weitere Verstaerkung am 2026-11-01: Displayrahmen/Rueckplatte/Scharnier,
+Platinentraeger, Deckelstutzen und Mast-Auflagen ueberarbeitet. Erneut alle
+22 Einzelteile und Montage, vier Negativtests, elf Freiraumchecks und
+Customizer-Gruppen bestanden. Kein neuer physischer Festigkeits-, Slicer-,
+Gasdichtheits- oder Hardwaretest; fruehere PNG-Ansichten zeigen den alten Stand.
+
+Customizer und Druck
+-------------------
+- Parameter sind nach Bauteil gruppiert und tragen Objektpraefixe.
+	Durchmesser und Hoehen heissen jetzt diameter und height statt d/h;
+	width/depth bezeichnen Breite/Tiefe, offset_x bzw. offsets_z Positionen.
+	print_* betrifft gemeinsame Druck-/Passungswerte, hardware_* reale
+	Bauteilhuellen. Gemeinsame Dichtungsmasse liegen in eigenen Gruppen.
+- Berechnete Innen-/Aussenmasse und Montagehoehen liegen unter [Hidden]
+	und erscheinen nicht als Eingaben. print_default_wall_thickness steuert
+	die Wandstaerke des Elektronikrohrs. Hardwaremasse in separaten Gruppen
+	bleiben anpassbar; ihre Veraenderung ist keine physische Fit-Bestaetigung.
+- render_circle_segments steuert global $fn (Standard weiter 72), z.B.
+	180 fuer feinere Rundungen an Kammer und passendem Bodenring. Mehr
+	Segmente vergroessern STL und Rechenaufwand; Schraubenschutz bleibt aktiv.
+- part_to_render waehlt Assembly oder Einzelteil. print_orientation=true
+  richtet Einzelteile auf Z=0 aus; false zeigt ihre lokalen Montagekoordinaten.
+- show_* blendet Baugruppen nur in der Montage ein/aus. soil_chamber_vent_open entfernt
+  dort den Stopfen; es steuert keine Hardware. display_lid_open_angle betrifft die
+  Montage, nicht den geschlossenen Druckexport. Hardware-Keepouts sind nur
+  Vorschauobjekte und werden nicht als Sensoren oder Platinen mitgedruckt.
+- soil_chamber: 180 mm innen, 90 mm hoch, 220-mm-Flansch, Dach nach unten
+  drucken. ground_ring: 35 mm Einstecktiefe, 8-mm-Zentrierstutzen; Stutzen
+  nach unten drucken. Beide maximal 220 x 220 mm bei Standardparametern.
+- sensor_tray, board_tray, top_cap und hinge_pin: flache bzw. verbundene
+  Basis bereits am Druckbett. sensor_hood und gps_radome: Dach nach unten.
+- display_pod: offene Rueckseite nach unten; display_backplate: ebene
+  Displayseite nach unten; display_lid: ebene Aussenseite nach unten.
+  rear_saddle: stehender Halbzylinder. soil_probe_guide ist optional und
+  kein gasdichter Kabelanschluss.
+- Starre Teile z.B. PETG/ASA, Eignung im Freien und Layerhaftung pruefen.
+  Transparenter Druck ist erlaubt, aber nicht automatisch optisch klar
+  oder ausreichend lichtdurchlaessig fuer eine Photosynthese-Auswertung.
+  Materialwahl wird nicht automatisch durch print_material gesteuert.
+- chamber_gasket, body_gasket, top_gasket, display_gasket, cable_grommet
+  und top_grommet aus TPU/TPE. vent_plug bevorzugt ebenfalls flexibel.
+  Nicht durch starres Material ersetzen und ungeprueft als dicht ansehen.
+- cable_grommet_cable_diameter (Standard 4 mm) an das reale Kabelbuendel anpassen;
+  cable_grommet passt standardmaessig durch Kammerdach + Rohrboden (6 mm),
+  top_grommet durch den 3-mm-Deckel. Kabel ohne Stecker durchfaedeln bzw.
+  Stecker erst danach montieren. Hohlraeume zwischen Adern abdichten.
+- Kein pauschales Supportfrei-Versprechen: Fensterleisten, horizontale
+  Bohrungen, Flanschueberhaenge und Nut-/Stopfenlippen im Slicer pruefen.
+  Insbesondere den Bodenring aussen am Flansch ggf. lokal stuetzen.
+  Flexteile mit duennen Waenden auf tatsaechlich erzeugte Druckbahnen pruefen.
+
+Umstellung bestehender Customizer-Presets
+--------------------------------------
+Die bisherigen part_to_render-Werte bleiben gueltig; sensor_post_test kommt
+hinzu. Alte Parameter-Presets/CLI-Overrides dagegen umbenennen oder neu
+anlegen; alte Variablennamen werden nicht als Kompatibilitaetsalias ausgewertet.
+Beispiele:
+
+Alter Name          Neuer Name
+sensor_post_h       soil_chamber_sensor_post_height
+sensor_post_x       soil_chamber_sensor_post_offset_x
+body_flange_d       electronics_shell_flange_diameter
+body_bolt_radius    electronics_shell_mount_bolt_radius
+top_mount_x         top_cap_mount_offset_x
+grommet_cable_d     cable_grommet_cable_diameter
+lid_open_angle      display_lid_open_angle
+vent_open           soil_chamber_vent_open
+
+Die Flansch-Assertion nennt jetzt die aktuellen Werte und den erforderlichen
+Mindestdurchmesser. Sie darf nicht entfernt werden, um unpassende Werte
+zu erzwingen; Flansch und Schraubenposition gemeinsam abstimmen.
+
+Sensorstuetzen und kleiner ASA-Probedruck
+---------------------------------------
+Gruppe "Messhaube - Sensorstuetzen":
+- soil_chamber_sensor_post_diameter: 10 mm Schaft (vorher 8 mm).
+- soil_chamber_sensor_post_base_diameter: 16 mm Anschluss am Dach.
+- soil_chamber_sensor_post_base_height: 5 mm Kegelstumpf direkt am Dach,
+	vom 10-mm-Schaft zum breiten Fuss; keine zusaetzliche Rundkehle modelliert.
+- soil_chamber_sensor_post_height: weiterhin 12 mm, Position +/-35 mm.
+- soil_chamber_sensor_post_pilot_diameter: 2,8 mm, Bohrtiefe 10 mm;
+	Bohrtiefe muss kleiner als Stuetzerhoehe bleiben, Dach nicht durchbohren.
+
+Sensortraeger und Schraubenpositionen bleiben unveraendert. Bei der
+vorgesehenen Drucklage (Dach am Bett) entsteht zuerst der breite Fuss,
+danach die schmalere Stuetze. Der Rendernachweis belegt keine ASA-Schichthaftung.
+
+Zuerst part_to_render="sensor_post_test" exportieren und drucken. Die
+30 x 30 x 15 mm Dachprobe verwendet dasselbe Stuetzer-Modul und dieselbe
+3-mm-Dachstaerke wie die Kammer; sie gehoert nicht in die Montage.
+Mit vorgesehenem ASA-Profil Anschluss, seitliche Belastbarkeit und
+Schraubpassung pruefen und Druckbedingungen/Ergebnis im Journal festhalten.
+Zugluft vermeiden, geschlossenen Bauraum sowie Kuehlung/Temperaturen nach
+Filamenthersteller verwenden. Nur bei ausreichender Probe die Kammer erneut
+drucken; Sensorstuetzen nicht zum Tragen oder Loesen der ganzen Haube nutzen.
+
+Weitere verstaerkte Druckteile
+-----------------------------
+- board_tray: Schienen 3,2 statt 2,4 mm, Basis 3 statt 2 mm, schraege
+	Fussstreben mit 8 mm Hoehe und 3 mm Breite. Die Schienen wachsen nach
+	aussen; innere Platinenpassung bleibt erhalten. Gesamthuelle nun etwa
+	50,86 x 23,76 x 116,61 mm. Die Basis darf nicht hoeher als 3 mm werden,
+	damit die Platinen-Unterkante frei bleibt; Rohrpassung wird abgesichert.
+- display_pod: Rahmen nominell 112 x 26 x 80 statt 104 x 26 x 72 mm;
+	Modul-Ausschnitt jetzt rechteckig fuer die rechteckige Hardwarehuelle,
+	Fenster weiterhin 75,5 x 50,5 mm. Eckschrauben nun X=+/-51, Z=+/-35 mm,
+	mit 10-mm-Domen und 2,8-mm-Pilotbohrungen, 10 mm tief.
+- display_backplate: zur neuen Rahmengroesse passende Platte und vier
+	konische Auflagen mit 1 mm Hoehe, Durchgang weiterhin 3,4 mm. Rahmen,
+	Rueckplatte und Klappe gemeinsam neu drucken; alte Displayteile passen
+	nicht zum neuen Lochbild. Rohradapter, Kabelweg und Rohr-Lochbild bleiben.
+- display_lid: breitere Scharnieranbindung und Freistellungen fuer die
+	Pod-Rollen; auch der Pod hat jetzt Freiraum fuer die mittlere Klappenrolle.
+	Positive display_lid_open_angle-Werte oeffnen nach aussen, Bereich 0..110.
+	Die alte Oeffnungsrichtung wurde korrigiert. Stift-/Knuckle-Laengen bleiben,
+	Filament weiterhin bevorzugt. Der Einzelteil-Druckexport bleibt geschlossen.
+- top_cap: innere Haubengewindebereiche mit 10-mm-Profil und 8-mm-Tiefe
+	verstaerkt. Aussenkontur des Stutzens, Deckel-Aussenmasse, Dichtnut und
+	Hauben-Lochbild bleiben erhalten; die zusaetzliche Masse liegt innen.
+- rear_saddle: zwei ebene 52 x 18 mm Auflagen mit schraegen, breiteren
+	Uebergaengen. Default-Ueberstand ueber den Aussenradius nur 1 mm, um
+	Gewindelaenge zu sparen. Rohr-Innenkontur und Langlochpositionen bleiben.
+	Scheibenauflage und vollstaendigen Mutter-Gewindeeingriff am echten
+	U-Buegel pruefen; mehr Material braucht dennoch mehr Gewindelaenge.
+
+Alle neuen Stellwerte liegen in der jeweiligen Customizer-Bauteilgruppe.
+Verstaerkungen sind keine Festigkeitsgarantie bei schlechter ASA-Schichthaftung.
+Lokal notwendige Supports, Schraubpassung und Freigaengigkeit am Druck pruefen.
+
+Slicer-Startwerte (keine getesteten Druckprofile)
+----------------------------------------------
+Teil               Layer/mm   Infill/%   Ziel-Waende
+ground_ring        0,24       30         4
+soil_chamber       0,20       25         4
+electronics_shell  0,20       20         4
+sensor_hood        0,20       20         3
+TPU-Dichtteile     0,16       100        2 oder passend zur duennen Kontur
+
+Wanddicke, Duese, Extrusionsbreite und tatsaechliche Druckbahnen entscheiden;
+in duennen Gehaeusewaenden kann die nominelle Infill-Einstellung wenig wirken.
+Helle starre Teile reduzieren ggf. solare Erwaermung; Materialwahl bleibt beim
+Nutzer. TPU 85A/95A und die vorhandene Nutkompression zuerst an kleinen
+Proben pruefen. Keine pauschale Flusserhoehung um 5 Prozent: Flow am Drucker
+kalibrieren. 100 Prozent Infill oder mehr Flow garantieren keine Dichtheit.
+
+Montage und moeglichst wenige Zukaufteile
+---------------------------------------
+1. Bodenring schonend am vorgesehenen, genehmigten Messort einsetzen;
+	lebende Vegetation und Moorboden moeglichst wenig stoeren. Sensorleitungen
+	von den Bodenfuehlern im Ring zur Kammer fuehren. Ring-Innenweite ist
+	standardmaessig 173,1 mm, nicht 180 mm.
+2. SCD41 und Kammer-BME280 ueber die Ausschnitte im sensor_tray legen und
+	mit kleinen Kabelbindern befestigen, ohne Gaszugang oder Bauteile zu
+	verdecken. Traeger mit zwei M3 x 12 mm Schrauben an den Dachstuetzen
+	befestigen (2,8-mm-Pilotloecher fuer Gewinde im Kunststoff; Passung testen).
+3. Kammerdichtung in die Nut des Rings legen; Kammer mit vier M4 x 12 mm
+	Schrauben und M4-Muttern befestigen. Die Sechskanttaschen unten am Ring
+	dienen als Mutternsicherung. Laengen sind Startwerte, am Druck pruefen.
+4. Rohr am aeusseren Fussflansch (80 mm Durchmesser, 4 mm hoch) mit vier
+	M3 x 12 mm Schrauben und Muttern auf dem Kammerdach befestigen. Schrauben
+	sind von oben ausserhalb des Rohrs erreichbar; Lochkreisradius 36 mm.
+	Muttern unten bei abgehobener Haube montieren. body_gasket und untere
+	Kabeltuelle einsetzen. Die Flanschschrauben liegen ausserhalb der Dichtung
+	und durchbrechen den inneren Rohrboden nicht. Ihre Kammerdach-Bohrungen,
+	Kabel und Durchfuehrungen bleiben abzudichten; der Flansch allein macht
+	weder Kammer noch Elektronik wasserdicht.
+5. Board auf dem verbundenen Traeger gegen Bewegung sichern. Oberen Deckel
+	mit top_gasket, top_grommet und zwei M3 x 12 mm Schrauben befestigen.
+	Die abgestuetzten Aussenlaschen liegen bei X=+/-38 mm, haben 10 mm
+	Durchmesser und 2,8-mm-Pilotloecher; Deckelbohrungen 3,4 mm. Die Dichtnut
+	bleibt durchgaengig, keine Gewinde in der duennen Rohrwand. Pilotpassung
+	und Anzugsmoment im Kunststoff testen; Einschmelzeinsaetze sind nicht
+	vorgesehen und nicht erforderlich. Aussen-BME280 am Deckel mit
+	Kabelbinder befestigen. Haube mit zwei M3 x 8 mm Schrauben in den
+	Pilotloechern des Deckelstutzens sichern. Radom mit zwei M3 x 8 mm
+	Schrauben und Muttern auf der Haube befestigen; Antenne real fixieren.
+6. Zuerst die Rueckplatte mit gekruemmtem Adapter, display_gasket und vier
+	M3 x 16 bis 20 mm Schrauben/Muttern am Rohr befestigen, solange ihre
+	innere Displayseite zugaenglich ist. Erst danach das Display von hinten
+	in den noch separaten Frontrahmen einsetzen. Platinen-Bohrbild,
+	Anschlussrichtung, Glas-/Touchfreiraum und Befestigung sind am echten
+	Modul zu pruefen: die Lochpositionen sind weiterhin Entwurfsannahmen.
+	Kabel verbinden und Frontrahmen mit vier M3 x 10 mm Schrauben an der
+	Rueckplatte befestigen; ihre Fuge abdichten. Der 18 x 10 mm breite
+	Langloch-Kabelweg verbindet Displayraum und Rohr (18 mm Gesamtbreite).
+7. Klappe bevorzugt mit einem etwa 70 mm langen Stueck vorhandenen
+	1,75-mm-Filaments montieren (Scharnierbohrung 2,2 mm); kein Zukauf noetig.
+	hinge_pin bleibt nur eine optionale, ungepruefte gedruckte Variante.
+	Bruchfestigkeit ist nicht bestaetigt. Stift gegen Herauswandern sichern;
+	Waerme zum Formen der Enden nur ausserhalb des Gehaeuses verwenden,
+	damit Scharnier und Elektronik nicht beschaedigt werden.
+	U-Schellen/Mast nur bei Bedarf nutzen;
+	deren reale Passung ist unveraendert offen.
+
+Displayverschraubung und optionale Luftmischung
+---------------------------------------------
+- Eckschrauben von display_pod/display_backplate jetzt bei X=+/-51 mm,
+	Z=+/-35 mm, mit 2,8-mm-Pilotbohrungen im groesseren Rahmen und 3,4-mm-
+	Durchgang in der Rueckplatte. Zur rechteckigen Modul-Ausschnittkante
+	bleiben am Pilotloch rechnerisch etwa 4,46 statt zuvor 1,46 mm Material.
+	Nicht auf +/-45 und +/-29 verschieben: dort liegt der Modul-Ausschnitt.
+	Testdruck/Schraubpassung erforderlich; weiterhin keine Einschmelzeinsaetze
+	vorgesehen, Pilotbohrungen nicht ungeprueft vergroessern.
+- Konzentrationsgradienten sind moeglich, aber die molare Masse allein
+	belegt keine starke CO2-Schichtung in dieser kleinen Kammer. Diffusion,
+	Temperatur/Konvektion und die lokale Bodenquelle beeinflussen den Verlauf.
+	Sanfte Luftmischung kann sinnvoll sein, muss aber auf Einfluesse auf die
+	Bodenoberflaeche und die Messung geprueft werden. Kein garantierter
+	linearer Anstieg oder bestimmtes R2, auch nicht bei dichtem Gehaeuse.
+- Kein Luefter oder Halter ohne konkreten Typ hinzugefuegt: 25/30 mm
+	Aussenmass allein reicht nicht fuer Bohrbild, Dicke und Freiraum. Ein
+	5-V-Luefter startet/laeuft nicht garantiert bei 3,3 V und ist nicht
+	garantiert vibrationsfrei. Nennspannung, Anlaufstrom, Leistungsbilanz
+	und Einbauposition klaeren; keine Aenderung der Verdrahtung/Versorgung
+	ohne Freigabe. Mischwirkung z.B. mit Messvergleichen und dokumentierten
+	Randbedingungen pruefen; bessere Kurven sind kein Genauigkeitsnachweis.
+
+Zusatzbedarf: vor allem kleine Schrauben/Muttern, Kabelbinder und geeignetes
+Dichtmittel fuer Kabel, Schrauben und Fugen. TPU/TPE ist nur noetig, wenn die
+flexiblen Dichtteile ebenfalls gedruckt werden sollen; alternativ passende
+Dichtung verwenden. Keine Spezial-O-Ringe, Kaufkammer oder Antriebe noetig.
+
+Physische Abnahme und Messgrenzen
+-------------------------------
+1. Zuerst kleine Fit-Teile (Stopfen, Kabeltuelle, Klappe/Scharnier) drucken.
+	Drucktoleranz, Nutkompression, Gewinde und Display-Bohrbild pruefen.
+2. Im Slicer alle Teile auf Z=0, geschlossene Druckbahnen und notwendige
+	lokale Supports pruefen. Render-Checks erkennen keine schlechte Haftung,
+	poroesen FDM-Waende oder ungeeigneten Schraubenverbindungen.
+3. Kammer und Kabelanschluesse mit geeigneter Niederdruck-/Leckpruefung
+	pruefen, ohne Sensor zu benetzen oder zu beaufschlagen. Regen- und
+	Kondensationstest getrennt durchfuehren; SCD41 nicht nass betreiben.
+4. Fuer Versuche Anfang/Ende der Schliessung und Spuelphasen extern mit
+	Uhrzeit protokollieren. CSV enthaelt noch keine Kammerzustandsmarkierung
+	und berechnet keinen CO2-Fluss. Stopfen bzw. abgehobene Haube fuer
+	ausreichend frische Luft zwischen begrenzten Messintervallen nutzen.
+5. Lufttemperatur, Druck, Sensor-Ansprechzeit, Kalibrierung und Luftmischung
+	beruecksichtigen. Kammer-Nennvolumen bis Dachunterseite etwa 2,21 Liter;
+	Ringstutzen, Sensoren, Halter und Vegetation verkleinern das effektive
+	Volumen. Messflaeche ist die reale Ring-Innenflaeche am Boden, nicht
+	der Flansch oder ungeprueft die 180-mm-Kammerflaeche.
+6. Dauerhaft geschlossene Kammer misst veraenderte Bedingungen. Auch fuer
+	das Schulprojekt Konzentration nicht als belegten Moor-CO2-Fluss oder
+	Nachweis einer Nettoaufnahme ausweisen. Lichtverhaeltnisse und lokale
+	Messflaeche begrenzen die Aussage; Ergebnisse und Bedingungen ins Journal.
