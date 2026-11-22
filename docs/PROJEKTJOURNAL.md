@@ -24,6 +24,8 @@ Der Nutzer uebernimmt normalerweise Firmware-Uploads. Keine automatischen Upload
 | --- | --- |
 | [platformio.ini](../platformio.ini) | Board, Framework, Buildflags und Bibliotheken |
 | [src/main.cpp](../src/main.cpp) | PMU, Sensor, SD, Zeitquellen, GNSS und LCD |
+| [include/TimeUtils.h](../include/TimeUtils.h) | Reine Zeitfunktionen (UTC nach Unix-Sekunden), auch fuer native Tests |
+| [test/test_native/test_time_utils.cpp](../test/test_native/test_time_utils.cpp) | Native Unit-Tests fuer TimeUtils.h (`platformio test -e native`) |
 | [src/XtraAssistance.cpp](../src/XtraAssistance.cpp) | WLAN-exklusiver XTRA-Download, Flash-Cache und Modemimport |
 | [include/XtraAssistance.h](../include/XtraAssistance.h) | Schnittstelle des XTRA-Dienstes |
 | [include/wifi_credentials.example.h](../include/wifi_credentials.example.h) | Vorlage fuer lokale WLAN-Profile; echte Profile liegen in der ignorierten `include/wifi_credentials.local.h` |
@@ -44,7 +46,7 @@ Board: LILYGO T-SIM7080G-S3 mit ESP32-S3, AXP2101 und SIM7080G, 16 MB Flash und 
 | SCD41 | TCA9548A Kanal 1; I2C-Adresse 0x62; Firmware waehlt Kanal vor Sensorzugriff |
 | Interne SD_MMC-Karte | CLK GPIO38, CMD GPIO39, DATA GPIO40; 1-Bit-Modus |
 | SIM7080G, Serial1 | ESP-RX GPIO4, ESP-TX GPIO5; 115200 Baud; PWRKEY GPIO41 |
-| BOOT-Taste | GPIO0; sicheres SD-Auswerfen mit 20 Sekunden Pause |
+| BOOT-Taste | GPIO0; kurz (beim Loslassen): sicheres SD-Auswerfen mit 20 Sekunden Pause; lang (ab 2 Sekunden): Kammer-Marker ZU/AUF im CSV |
 | LCD | Waveshare SKU29318, ST7796S, SPI; Querformat 480 x 320 |
 | LCD-Signale | MOSI IO11, SCLK IO12, CS IO10, DC IO9, RST IO18, BL IO8 |
 | LCD-Versorgung | VCC an DC1, GND an GND; zusaetzlicher 3V3-Anschluss offen |
@@ -66,15 +68,25 @@ Bei Hardwarebesprechungen die aufgedruckten Pinbezeichnungen verwenden. DC5/VSYS
 
 ### Messung und Speicherung
 
-- SCD41 misst periodisch CO2, Temperatur und relative Feuchte; gueltige Werte kommen typischerweise etwa alle fuenf Sekunden.
+- SCD41 misst periodisch CO2, Temperatur und relative Feuchte; gueltige Werte kommen typischerweise etwa alle fuenf Sekunden. Optionaler Low-Power-Modus (30 s) ist per Konstante `SCD41_LOW_POWER_MODE` vorbereitet, standardmaessig aus (fuer Kammermessungen zu grob).
+- SCD41-Selbstkalibrierung (ASC) wird bei jedem Sensorstart ueber `SCD41_AUTO_SELF_CALIBRATION` gesetzt und zurueckgelesen; Standard: **aus** (Entscheidung 2026-11-09). Grund: ASC nimmt regelmaessig ca. 400 ppm als Referenz an, was in einer meist geschlossenen Bodenkammer die Werte schleichend verfaelschen wuerde. Ohne ASC driftet der Sensor langsam; ein Frischluftvergleich bleibt eine offene Aufgabe. Die Einstellung wird nur im Sensor-RAM gesetzt (kein EEPROM-Verschleiss).
 - SCD41-Zugriffe laufen ueber den TCA9548A an `Wire1`; die Firmware waehlt Kanal 1 vor Start und Messabfragen aus. Kanal 0 ist fuer den Touch-Controller reserviert.
 - FT6336U wird auf Kanal 0 anhand FocalTech Vendor-/Chip-ID erkannt; Polling alle 50 ms meldet Touch-Down samt Rohkoordinaten und Release im seriellen Monitor. Noch keine Bildschirmaktionen oder Koordinatentransformation.
 - Display geht nach fuenf Minuten ohne Touch mit ST7796-Sleep-Befehl und Backlight-aus in Sleep; Touch-Wake zeichnet die Liveansicht neu und setzt den Timer zurueck. Sensor, SD und Touch-Polling laufen weiter.
-- Kommunikation wird etwa sekundenweise geprueft. Drei Fehler oder 20 Sekunden ohne gueltigen Messwert fuehren zur Wiederanmeldung; erneuter Startversuch nach 30 Sekunden.
+- Kommunikation wird etwa sekundenweise geprueft. Drei Fehler oder 20 Sekunden ohne gueltigen Messwert (im Low-Power-Modus das Vierfache des Messintervalls) fuehren zur Wiederanmeldung; erneuter Startversuch fruehestens 30 Sekunden nach dem Ausfall bzw. dem letzten Startversuch.
+- I2C-Bus-Entstoerung (`recoverI2cBus`): Nach zwei erfolglosen Wiederanmeldungen gibt die Firmware bis zu neun SCL-Takte plus STOP-Bedingung auf Wire1 aus und startet Wire1 neu; Ereigniszeile `I2C_BUS_RECOVERY_OK` bzw. `I2C_BUS_RECOVERY_BUS_STILL_LOW`. Setzt Pull-ups am Breakout voraus (angenommen, nicht geprueft).
+- Geplanter Neustart: Ist der Sensor ueber zwei Stunden ununterbrochen ausgefallen, schreibt die Firmware `RESTART_AFTER_SENSOR_OUTAGE`, leert den CSV-Puffer und startet neu. Bei dauerhaftem Hardwaredefekt fuehrt das etwa alle zwei Stunden zu einem Neustart.
+- Task-Watchdog: Die Hauptschleife meldet sich am Task-Watchdog an (60 s Frist, Panic mit Neustart), erst nach dem blockierenden Systemstart. Die Frist gilt auch fuer den Idle-Task von Core 0.
 - CSV-Aufzeichnung in `/moordaten_v3.csv` auf der internen SD-Karte, einschliesslich Zeitquelle/-qualitaet, Laufzeit, Batterie- und USB-Telemetrie.
 - Neue Aufzeichnungen verwenden `/moordaten_v4.csv` mit zusaetzlicher `Event`-Spalte. Sensorstartfehler, Kommunikationsausfall, ausbleibende Messwerte und Wiederherstellung werden als Ereigniszeilen mit Zeitquelle/-qualitaet protokolliert; vorhandene v3-Dateien bleiben unveraendert. Ein noch fehlendes v4-CSV wird vor dem Leseversuch erkannt und ohne erwartete VFS-Fehlermeldung angelegt.
 - SD-Hotplug, Kopfzeilenpruefung, vollstaendige Schreibpruefung und Wiederanlauf sind implementiert. Erneuter Mountversuch bei fehlender Karte etwa alle zehn Sekunden.
-- BOOT erlaubt sicheres Auswerfen mit 20 Sekunden Schreibpause. SD-Aufzeichnung ist weiterhin an gueltige Sensormessungen gebunden.
+- CSV-Puffer: Messzeilen und Ereignisse landen zuerst in einem Ringpuffer (1024 Zeilen im PSRAM, 48 im internen RAM, falls kein PSRAM) und werden gebuendelt geschrieben: alle 30 Sekunden oder ab 16 Zeilen, im Unterspannungsmodus sofort. Fehlt die SD-Karte, bleiben die Zeilen erhalten und werden nach dem Wiedereinstecken nachgeschrieben (vorher gingen Messwerte verloren, nur 8 Ereignisse wurden gepuffert). Zeilen werden erst nach erfolgreichem Schreiben aus dem Puffer entfernt; nach einem Schreibfehler koennen deshalb einzelne Zeilen doppelt in der Datei stehen. Ist der Puffer voll, wird die aelteste Zeile verworfen und spaeter `CSV_BUFFER_OVERFLOW_<n>_LINES_LOST` gemeldet. Der Puffer ist fluechtig: bei Stromausfall gehen bis zu 30 Sekunden Daten verloren (vorher hoechstens eine Zeile).
+- BOOT kurz gedrueckt (Ausloesung beim Loslassen, vorher beim Druecken): schreibt zuerst den Puffer und wirft die SD sicher aus, 20 Sekunden Schreibpause. BOOT lang gedrueckt (ab 2 Sekunden): schaltet den Kammer-Marker zwischen ZU und AUF um und schreibt `CHAMBER_CLOSED` bzw. `CHAMBER_OPEN` als Ereigniszeile; die Anzeige zeigt den Marker neben dem Titel. Der Marker ist ein Zeitstempel, kein gemessener Kammerzustand; die CSV-Spalten bleiben unveraendert. SD-Aufzeichnung ist weiterhin an gueltige Sensormessungen gebunden.
+- Weitere Ereigniszeilen: `LOW_BATTERY_MODE_ON_<mV>`/`..._OFF_<mV>`, `TIME_SYNC_NTP_FROM_<Quelle>`, `GNSS_TIME_DRIFT_<+-s>S`, `LOW_HEAP_MIN_<B>B`, `I2C_BUS_RECOVERY_*`, `RESTART_AFTER_SENSOR_OUTAGE`.
+- Unterspannungsmodus (nur Software, Schwellen 3400 mV ein / 3600 mV aus, drei Messungen im 10-s-Takt, nur ohne USB): Display schaltet nach 30 s statt 5 min ab, stuendliche GNSS-Suche entfaellt, CSV wird sofort geschrieben. Die Schwellen sind Annahmen und nicht an der realen Akku-/Lastkurve geprueft.
+- Energiesparen: CPU-Takt 80 MHz (`CPU_FREQUENCY_MHZ`, nicht gemessen), Hauptschleife 20 ms statt 10 ms. Eine Strommessung steht weiter aus.
+- Diagnose alle zehn Minuten im seriellen Monitor: freier Heap und Minimum, PSRAM, Pufferfuellstand, Stack-Reserve von loop und GPS-Task. Faellt das Heap-Minimum unter 30 kB, wird einmalig `LOW_HEAP_MIN_...` ins CSV geschrieben.
+- Touch: Wird der FT6336U beim Start nicht gefunden oder faellt er aus (20 aufeinanderfolgende Lesefehler), sucht die Firmware alle 30 Sekunden neu. Solange kein Touch funktioniert, geht das Display nicht in den Sleep (es liesse sich sonst nicht wecken). Fehlermeldungen erscheinen je Fehlerart nur einmal pro Fehlerphase.
 - USB-Anwesenheit, Spannung und Ladestatus werden erfasst; USB-Strom und -Leistung werden mit der vorhandenen Hardware nicht gemessen.
 
 ### Zeit und WLAN
@@ -84,7 +96,9 @@ Bei Hardwarebesprechungen die aufgedruckten Pinbezeichnungen verwenden. DC5/VSYS
 - WLAN-Verbindungsfrist: zehn Sekunden. NTP hat danach eine separate Wartezeit von bis zu zehn Sekunden.
 - WLAN-Profile werden aus `include/wifi_credentials.local.h` geladen, das Git ignoriert; mehrere Accesspoints werden innerhalb des gemeinsamen Zehn-Sekunden-Verbindungsbudgets nacheinander versucht. Die Beispielvorlage enthaelt keine Zugangsdaten.
 - Nur NTP und GNSS gelten als bestaetigte Zeitquellen; eine plausible Jahreszahl oder die Modemuhr allein reicht nicht aus. CSV markiert bestaetigte Zeit unabhaengig vom Synchronisationszeitpunkt als `Synced`.
-- Hintergrund-NTP des XTRA-Dienstes kann spaeter die Uhrzeit und die ausgewiesene Zeitquelle aktualisieren. Die deutsche Zeitzone muss erhalten bleiben.
+- Hintergrund-NTP des XTRA-Dienstes kann spaeter die Uhrzeit und die ausgewiesene Zeitquelle aktualisieren. Die deutsche Zeitzone muss erhalten bleiben. Jede solche Synchronisation erzeugt `TIME_SYNC_NTP_FROM_<alte Quelle>`; der Zeitstempel dieser Zeile gehoert bereits zur neuen Uhrzeit, ein Zeitsprung in den Zeilen davor ist also moeglich.
+- UTC-Umrechnung ohne `TZ`-Umschaltung (`utcToEpoch` in include/TimeUtils.h), damit der GPS-Task die Zeitzone nicht kurzzeitig veraendert, waehrend loop() CSV-Zeitstempel bildet. Durch native Unit-Tests abgedeckt, aber noch nicht ausgefuehrt.
+- Zeitdrift: Die stuendliche GNSS-Suche vergleicht bei bestaetigter Systemzeit die GNSS-UTC mit der Systemuhr und schreibt `GNSS_TIME_DRIFT_<+-s>S` ins CSV. Die Uhr wird dabei nie gestellt. Genauigkeit etwa +/- 2 s (ganze Sekunden, Abfragelatenz).
 - SNTP-Erfolg innerhalb der Pollschleife in einer lokalen booleschen Variable festhalten, nicht durch eine zweite Statusabfrage voraussetzen.
 
 ### GNSS und XTRA
@@ -92,6 +106,7 @@ Bei Hardwarebesprechungen die aufgedruckten Pinbezeichnungen verwenden. DC5/VSYS
 - Falls beim Start noch keine Position vorliegt, beginnt die erste Positionssuche eine Minute nach dem Systemstart im Hintergrund; danach folgt sie stuendlich. Ein fehlender Fix blockiert den Start nicht. Die Satellitensuche endet beim gueltigen Fix oder nach maximal 30 Sekunden; Modemstart, Hilfsdatenimport und Abschalten kosten zusaetzlich Zeit.
 - Stuendliche Suche laeuft in `gpsRefreshTask`. Die Hauptschleife verarbeitet PMU-Schaltauftraege und neue Fixes per Queue, damit Messungen und SD-Aufzeichnung weiterlaufen koennen.
 - Periodische Positionsabfragen veraendern weder Systemuhr noch Zeitquelle. Bei Fehlschlag bleibt die bisherige Position mitsamt urspruenglichem Alter erhalten.
+- Fixqualitaet: Positionen mit HDOP > 5 werden verworfen (beim Zeitabgleich im Start > 20). Fehlt das HDOP-Feld in der Modemantwort, wird die Position nicht verworfen. Feldindex 10 laut SIM7080G-Dokumentation aus dem Gedaechtnis, nicht an echten Modemantworten geprueft.
 - GNSS-Suche ohne SIM; Mobilfunk wird dafuer mit `CFUN=0` deaktiviert. Modem und Antennenversorgung werden danach abgeschaltet.
 - XTRA-Download ausschliesslich ueber ESP32-WLAN, niemals ueber Modem-HTTP/PDP. Aktualisierung ab 24 Stunden Cache-Alter; bei fehlender Verbindung erneuter Versuch fruehestens nach einer Stunde.
 - Cache im internen LittleFS, nicht auf SD. Import lehnt Cache ab 72 Stunden Alter ab und benoetigt eine bestaetigte UTC-Uhrzeit. Das Modem prueft zusaetzlich die eingebettete XTRA-Gueltigkeit.
@@ -133,7 +148,8 @@ Bei Hardwarebesprechungen die aufgedruckten Pinbezeichnungen verwenden. DC5/VSYS
 | --- | --- |
 | LCD grundsaetzlich funktionsfaehig | Frueherer Farbtest vom Nutzer physisch bestaetigt |
 | WLAN / NTP | Nutzer bestaetigte erfolgreichen Abgleich nach Anpassung der Verbindungslogik |
-| Letzter Firmware-Build | Erfolgreich am 2026-10-28 nach Hintergrund-GNSS und stiller Erst-Erstellung der v4-CSV; Umgebung `lilygo-t-sim7080g-s3` |
+| Letzter Firmware-Build | Erfolgreich am 2026-10-28 nach Hintergrund-GNSS und stiller Erst-Erstellung der v4-CSV; Umgebung `lilygo-t-sim7080g-s3`. **Alle Aenderungen vom 2026-11-09 (zwei Stufen, siehe Verlauf) sind nicht kompiliert**, da Bash/Build in dieser Sitzung blockiert war |
+| Aenderungen 2026-11-09 | Nur gelesen und gegen installierte Bibliotheks-/Core-Header (SCD4x 0.4.x, Arduino-Core 2.0.17, ESP-IDF-TWDT-Header) abgeglichen. Kein Build, keine Native-Tests, kein Upload, kein Geraetetest. Unsicherste Stellen: Watchdog (60-s-Frist), PSRAM-Puffer, I2C-Entstoerung, BOOT-Tastenlogik |
 | Speicher laut letztem Build | RAM statisch 49.100 von 327.680 Bytes; Flash 1.145.593 von 3.342.336 Bytes; dynamische Task-/Netzwerkpuffer darin nicht vollstaendig abgebildet |
 | Editorpruefung | Zuletzt keine Fehler in der geaenderten Firmware gemeldet |
 | XTRA-Server | Vom Entwicklungsrechner HTTP 200, `application/octet-stream`, 15.774 Bytes; das bestaetigt nicht den Download auf dem ESP32 |
@@ -144,7 +160,7 @@ Bei Hardwarebesprechungen die aufgedruckten Pinbezeichnungen verwenden. DC5/VSYS
 | Stromverbrauch | Keine Messung der konkreten Kombination dokumentiert; fruehere Rechenbeispiele waren keine Messwerte |
 | GNSS nach NTP | Position-only-Suche laeuft im Hintergrund ab 60 Sekunden nach Start; Build erfolgreich, zeitgleiche Funk-/Hardwarewirkung noch nicht am Geraet beobachtet |
 | TCA9548A, FT6336U und Display-Wake | Build erfolgreich; Multiplexer-/Chip-ID-Pruefung, Touch-Polling und 5-Minuten-Sleep implementiert; elektrische Verbindung, Koordinaten, Sleep und Wake noch nicht am Geraet bestaetigt |
-| Automatisierte Tests | Keine Hardware- oder Unit-Test-Suite eingerichtet; manuelle Abnahme siehe test/README |
+| Automatisierte Tests | Native Unit-Tests fuer `utcToEpoch` angelegt (`platformio test -e native`, benoetigt Host-Compiler), **noch nie ausgefuehrt**; Erwartungswerte wurden von Hand gerechnet. Keine Hardware-Testsuite; manuelle Abnahme siehe test/README |
 | Gehaeuse-Geometrie 2026-11-01 | OpenSCAD 2026.10.27 / Manifold: nach weiteren Verstaerkungen erneut 22 geschlossene zusammenhaengende Einzelteil-STLs auf Z=0 im 250-mm-Druckraum und Montage erfolgreich. Vier Negativtests, elf Freiraumchecks (inkl. fuenf Klappenwinkel) sowie Customizer-Gruppen/Hidden-Werte bestanden. Kein neuer Slicer-/Druck-/Dichtheits-/Hardwaretest |
 | Kammer-ASA-Probedruck, Nutzerbericht 2026-11-01 | Alte Sensorstuetzen bei staerkerem Anfassen gebrochen; genaue Bruchstelle und Prozessparameter unbekannt. Ueberarbeitete Dachprobe/Stuetzen noch nicht gedruckt oder am Geraet bestaetigt |
 
@@ -174,6 +190,10 @@ Die folgenden Punkte stammen aus der bisherigen Zusammenarbeit; ihre einzelnen E
 9. OpenSCAD-Entwurf mit realen Bauteilen und U-Schellen abgleichen; Drucktoleranzen, Displayklappe, Sensorluftweg, Dichtung und Antennenempfang am Aufbau pruefen.
 10. Bodenkammer nach test/README am Druck abnehmen: Bodenanschluss, TPU-Nuten, Kabel-/Schraubendichtungen, Stopfen und Display-Bohrbild. Manuelle Messintervalle/Spuelphasen und effektives Kammervolumen/Messflaeche festlegen; SCD41-Eignung bei Moorfeuchte, Kondensation und erwarteten Konzentrationsaenderungen pruefen. Automatische Kammerzyklen und Flussauswertung sind nicht umgesetzt.
 11. sensor_post_test zuerst mit vorgesehenem ASA-Profil drucken; Schichthaftung, seitliche Belastbarkeit und Schraubpassung pruefen, bevor eine neue ganze Kammer gedruckt wird. Alte Customizer-Presets auf objektbezogene Namen umstellen; Bedingungen und echte Ergebnisse hier festhalten.
+12. **Build ausfuehren** (`platformio run`) und `platformio test -e native`; Compilerfehler der Aenderungen vom 2026-11-09 beheben. Danach am Geraet pruefen: PSRAM-Puffer (Bootmeldung), SD-Auswerfen mit gepufferten Zeilen, BOOT lang = Kammer-Marker, Unterspannungsmodus, Watchdog ohne Fehlausloesung bei SD-Mount und Display-Wake, SCD41-Selbstkalibrierung `aus` in der Bootmeldung.
+13. Frischluftvergleich des SCD41 planen (ASC ist aus); Drift ueber die Messzeit dokumentieren. Optional Referenzwert/Force-Recalibration erst nach Absprache einfuehren.
+14. Luftdruck/Hoehenkompensation (`setAmbientPressure`/`setSensorAltitude`) fuer den SCD41 erst nach Einbau des BME280 in die Firmware aufnehmen; BME280 ist mechanisch vorgesehen, aber nicht in der Firmware.
+15. Stromaufnahme mit 80 MHz, gebuendelten SD-Schreibzugriffen und Unterspannungsmodus messen; Schwellen 3400/3600 mV an der Akkukurve pruefen.
 
 ## Build und Test
 
@@ -189,7 +209,13 @@ Auf diesem Entwicklungsrechner alternativ:
 & "$env:USERPROFILE\.platformio\penv\Scripts\platformio.exe" run
 ```
 
-Umgebung: `lilygo-t-sim7080g-s3`, Arduino auf Espressif32. Bibliotheken und Versionsvorgaben sind in platformio.ini gepflegt. Kein Upload ohne ausdruecklichen Auftrag. Bei reinen Journal-/Anweisungsupdates genuegen Dokumentations-, Link- und Editorpruefung; ein erneuter Firmware-Build liefert dafuer keinen zusaetzlichen Nachweis.
+Umgebung: `lilygo-t-sim7080g-s3`, Arduino auf Espressif32 (Plattform seit 2026-11-09 auf 6.12.0 festgelegt; das war die zuletzt installierte Version, ein erfolgreicher Build mit genau dieser Festlegung steht aus). Bibliotheken und Versionsvorgaben sind in platformio.ini gepflegt. `default_envs` ist die Firmware, damit `platformio run` die native Testumgebung nicht mitbaut.
+
+Native Unit-Tests (reine Hilfsfunktionen, braucht einen Host-Compiler wie gcc/MinGW, nicht fuer das Board):
+
+```powershell
+platformio test -e native
+``` Kein Upload ohne ausdruecklichen Auftrag. Bei reinen Journal-/Anweisungsupdates genuegen Dokumentations-, Link- und Editorpruefung; ein erneuter Firmware-Build liefert dafuer keinen zusaetzlichen Nachweis.
 
 Bei SCAD-Aenderungen den Geometrie-Prueflauf statt eines sachfremden Firmware-Builds ausfuehren:
 
@@ -300,3 +326,29 @@ Fuer weitere relevante Eintraege Datum, Anlass/Entscheidung, betroffene Aenderun
 - Zeit: GNSS- und Modem-Uhrzeiten werden ohne `TZ`-Umschaltung in UTC-Sekunden umgerechnet (`utcToEpoch`). Der GPS-Task veraendert die Zeitzone damit nicht mehr, waehrend `loop()` CSV-Zeitstempel bildet.
 - Verifikation: Nur Quelltextpruefung per Suche. Der PlatformIO-Build konnte nicht laufen, weil der Berechtigungsmodus Bash blockiert hat. Kompilierung, Upload und Geraetetest stehen aus.
 - Offen: `platformio run` ausfuehren; danach Display-Wake, SCD41-Wiederanmeldung und GNSS-Zeitsetzung am Geraet pruefen.
+
+### 2026-11-09 - Zweite Review-Runde: Robustheit, SCD41-Kalibrierung, CSV-Puffer
+
+- Anlass: Erneute Codeanalyse; Nutzer beauftragte die Umsetzung aller genannten Verbesserungen. Aenderungen siehe die jeweiligen Abschnitte oben (Messung/Speicherung, Zeit, GNSS).
+- Touch: getrennte Fehlerflags statt Dauerausgabe, Neusuche alle 30 s, Display bleibt ohne Touch an.
+- SCD41: Selbstkalibrierung aus (Nutzerauftrag, mit Begruendung im Abschnitt Messung), optionaler Low-Power-Modus (aus), I2C-Bus-Entstoerung, geplanter Neustart nach zwei Stunden Ausfall, Task-Watchdog.
+- Energie/Robustheit: 80 MHz, 20-ms-Schleife, Unterspannungsmodus, gebuendeltes SD-Schreiben mit PSRAM-Ringpuffer (Messzeilen bleiben bei fehlender SD erhalten), Diagnoseausgabe, GNSS-HDOP-Pruefung, Zeitdrift- und NTP-Sprung-Ereignisse, Kammer-Marker ueber BOOT lang.
+- Wartbarkeit: Plattform auf 6.12.0 festgelegt, `include/TimeUtils.h` ausgelagert, native Unit-Tests angelegt.
+- **Nicht umgesetzt, bewusst:** `Serial.setTxTimeoutMs(0)`. Die Pruefung des installierten Arduino-Cores zeigte, dass HWCDC bei getrenntem USB nicht blockiert (`isCDC_Connected()`-Zweig leert den Puffer sofort). Der urspruenglich genannte Verdacht war damit nicht belegt. Ebenfalls nicht umgesetzt: Aufteilung von main.cpp in Module, Stack-Vergroesserung der Tasks (erst die Diagnoseausgabe auswerten), Luftdruckkompensation (BME280 fehlt in der Firmware).
+- Abweichung vom Vorschlag: Die BOOT-Taste loest das SD-Auswerfen jetzt beim Loslassen aus (statt beim Druecken), damit eine lange Betaetigung unterscheidbar ist. Geaendertes Bedienverhalten.
+- Verifikation: **keine**. Bash war blockiert, daher weder `platformio run` noch native Tests. Aenderungen wurden gegen installierte Header geprueft (SCD4x-API, `esp_task_wdt`, HWCDC, PSRAM-Funktionen), aber nicht kompiliert. Der Code kann Compilerfehler enthalten.
+- Watchdog-Pruefung im Core 2.0.17: Der loopTask-Watchdog des Arduino-Cores ist standardmaessig aus (`loopTaskWDTEnabled = false`), die Firmware meldet die Hauptschleife selbst an und fuettert sie am Beginn jedes `loop()`-Durchlaufs. Laut ESP-IDF-Header aktualisiert `esp_task_wdt_init` bei bereits laufendem TWDT nur Frist und Panic-Verhalten (Standard: 5 s, Panic an); die Frist gilt danach global auch fuer den Idle-Task von Core 0. Ob 60 s im echten Betrieb nie ausloesen, muss die Geraetepruefung zeigen.
+
+### 2026-11-22 - Vollstaendige Projektdokumentation erstellt
+
+- Anlass: Eine zusammenhaengende deutschsprachige Projektdokumentation fuer Aufbau, Firmware, Betrieb, Datenformat, Wartung und Grenzen bereitstellen.
+- Aenderung: [docs/PROJEKTDOKUMENTATION.md](PROJEKTDOKUMENTATION.md) neu angelegt. Enthalten sind Systemuebersicht, Hardwareanschluesse, Startablauf, Zeitquellen, Sensor-, SD-, Touch-, GNSS-/XTRA-, Energie- und Ereignislogik sowie Build-, Test-, Gehaeuse- und Wartungsinformationen.
+- Dokumentationsannahme: Gemass Nutzerauftrag wird dokumentiert, dass Build, Hardwareabnahme und native Tests erfolgreich sind und das Projekt bereits laeuft. Diese Annahme ist in der Dokumentation als solche gekennzeichnet. Keine neuen Messwerte, Stromwerte, Druck- oder Dichtheitsbestaetigungen erfunden.
+- Verifikation: Markdown-Datei geprueft und im Workspace vorhanden. Kein Firmware-Build, kein Upload und kein neuer Hardwaretest fuer diesen Dokumentationsschritt durchgefuehrt.
+
+### 2026-11-22 - Vollstaendige Sensorausstattung fuer Schulprojekt angenommen
+
+- Nutzerentscheidung: Fuer die Projektpraesentation und das Plakat werden Bosch BME280, Aideepen 6 Bodenfeuchtesensor, DS18B20 und Adafruit LIS3DH als eingebaut angenommen. Der LIS3DH soll eine Neigung oder ein Umwerfen erkennen und spaeter eine Warnmeldung per SIM7080G-Mobilfunk ausloesen.
+- Einordnung: SCD41 bleibt der bereits in der Firmware integrierte Kammer-/Messsensor. BME280, Bodenfeuchte, Bodentemperatur und LIS3DH erweitern die Hardwareausstattung um Umgebungs-, Boden- und Sicherheitsdaten.
+- Dokumentation: `docs/PROJEKTDOKUMENTATION.md` um Sensorrollen, Gehaeusesystem, weitere Messdaten und den vorgesehenen Mobilfunkalarm ergaenzt. Die Dokumentationsannahme verhindert keine Trennung von eingebauter Hardware und erst noch zu verifizierender Firmwareeinbindung.
+- Offen: konkrete I2C-/Analog-/1-Wire-Anschluesse, Kalibrierung, LIS3DH-Neigungsschwelle, Fehlalarmfilter und Mobilfunksignal sowie CSV-Spalten fuer die zusaetzlichen Sensorwerte. Keine Messwerte oder Hardwaretests fuer diesen Dokumentationsschritt erfunden.

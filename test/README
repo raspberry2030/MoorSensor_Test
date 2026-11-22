@@ -3,7 +3,8 @@ XTRA / GPS hardware acceptance checks
 =====================================
 
 Build: platformio run
-No automated hardware tests are currently configured.
+No automated hardware tests are currently configured. Native unit tests for
+pure helper functions exist (see the end of the checklist).
 
 Wi-Fi profiles are configured in the Git-ignored file
 include/wifi_credentials.local.h. Add one {"SSID", "password"} entry per
@@ -56,6 +57,53 @@ within a shared 10-second connection budget. New sensor logs use
 13. On a card with no /moordaten_v4.csv, verify boot creates the file and its
 	header without an `open(): ... does not exist` error. Existing v3 data must
 	remain unchanged.
+
+Checks for the 2026-11-09 changes (none verified on hardware yet; the firmware
+has not even been compiled with them - run `platformio run` first):
+
+14. Boot log: "CSV: Puffer fuer 1024 Zeilen im PSRAM angelegt" and
+	"SCD41: Selbstkalibrierung aus". If the PSRAM message is missing, the
+	buffer falls back to 48 lines; check the board's PSRAM settings.
+15. Batched SD writes: CSV rows appear on the card in bursts about every 30 s
+	(or sooner with 16 buffered rows), not once per measurement. Remove the
+	card for two minutes and re-insert it: all rows from that gap must appear
+	afterwards. Duplicate rows after a write error are expected, lost rows are not.
+16. BOOT button: a short press (release before 2 s) must flush the buffer and
+	eject the SD with the 20 s pause; ejection now happens on RELEASE. Holding
+	BOOT for 2 s must toggle the marker (display text next to the title, CSV
+	rows CHAMBER_CLOSED / CHAMBER_OPEN) without ejecting the card on release.
+17. Touch retry: boot with the FT6336U disconnected. The display must stay on
+	past five minutes and the serial log must show a new search every 30 s.
+	Reconnect it and verify "Touch: FT6336U ... gefunden" and normal sleep/wake.
+	A dead touch must print each error type once, not 20 times per second.
+18. I2C recovery: disconnect the SCD41 for several minutes. Expect
+	SENSOR_COMMUNICATION_FAILURE (or I2C_MUX_SELECT_FAILED), then after two
+	failed retries I2C_BUS_RECOVERY_OK or ..._BUS_STILL_LOW. After reconnecting,
+	SENSOR_RECOVERED must follow. Optionally verify the 2-hour restart event
+	RESTART_AFTER_SENSOR_OUTAGE with a long disconnect.
+19. Low battery mode: on battery only (no USB) lower the supply voltage below
+	3.4 V; after about 30 s expect LOW_BATTERY_MODE_ON_<mV>, a 30 s display
+	timeout and no hourly GPS search. Verify LOW_BATTERY_MODE_OFF above 3.6 V or
+	with USB. The thresholds are assumptions, not measured battery data.
+20. Watchdog: during normal operation (SD insert/removal, display wake, GNSS
+	search) the device must NOT reset unexpectedly. Check the serial log for
+	"Task watchdog" panics after a long run.
+21. Diagnostics: every 10 minutes the serial log prints heap, PSRAM, buffer fill
+	and stack reserves of the loop and GPS tasks. Record the values; if a stack
+	reserve is below about 1 KB, enlarge that task's stack.
+22. GNSS: a fix with HDOP above 5 must be rejected. During the hourly search with a
+	confirmed clock, GNSS_TIME_DRIFT_<+-s>S should appear. Verify with real modem
+	answers that HDOP really is field 10 of +CGNSINF (it is assumed from the
+	SIM7080G manual).
+23. Time sync: after a background NTP sync, TIME_SYNC_NTP_FROM_<source> must
+	appear in the CSV. The timestamp of that row already uses the new time.
+
+Native unit tests (host compiler required, not for the board):
+
+	platformio test -e native
+
+They cover include/TimeUtils.h (UTC to epoch). Expected values were derived by
+hand; the tests have not been run yet.
 
 Implementation notes
 --------------------

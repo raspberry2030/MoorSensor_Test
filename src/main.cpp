@@ -14,6 +14,7 @@
 #include <Arduino_GFX_Library.h>
 #include "GoetheBootImage.h"
 #include "XtraAssistance.h"
+#include "TimeUtils.h"
 #if __has_include("wifi_credentials.local.h")
 #include "wifi_credentials.local.h"
 #else
@@ -23,6 +24,7 @@
 #include "esp_log.h"
 #include "esp_sntp.h"
 #include "esp_timer.h"
+#include "esp_task_wdt.h"
 #include <atomic>
 #include <freertos/queue.h>
 
@@ -32,6 +34,46 @@ XPowersAXP2101 PMU;
 constexpr uint32_t GNSS_SYNC_TIMEOUT_MS = 30000;
 constexpr uint32_t WIFI_CONNECT_TIMEOUT_MS = 10000;
 volatile uint8_t wifiDisconnectReason = 0;
+
+// --- Betriebsparameter (Energie, SCD41, Robustheit) ---
+// CPU-Takt: 80 MHz ist das Minimum fuer WLAN und spart gegenueber 240 MHz Strom (nicht gemessen).
+constexpr uint32_t CPU_FREQUENCY_MHZ = 80;
+// SCD41-Selbstkalibrierung (ASC): aus, weil sie davon ausgeht, dass der Sensor regelmaessig
+// ca. 400 ppm sieht. In einer meist geschlossenen Bodenkammer mit hohem CO2 wuerde sie die Werte
+// schleichend verfaelschen. Ohne ASC driftet der Sensor langsam; Frischluftvergleich einplanen.
+constexpr bool SCD41_AUTO_SELF_CALIBRATION = false;
+// Low-Power-Modus des SCD41: 30 s statt 5 s Messintervall. Spart Strom, ist fuer Kammermessungen
+// mit schnellem Konzentrationsverlauf aber zu grob; daher standardmaessig aus.
+constexpr bool SCD41_LOW_POWER_MODE = false;
+constexpr uint32_t SCD41_MEASUREMENT_INTERVAL_MS = SCD41_LOW_POWER_MODE ? 30000UL : 5000UL;
+constexpr uint32_t SENSOR_NO_MEASUREMENT_TIMEOUT_MS = 4 * SCD41_MEASUREMENT_INTERVAL_MS;
+constexpr uint32_t CHART_LINE_GAP_MS = 3 * SCD41_MEASUREMENT_INTERVAL_MS;
+// Der Ereignisname bleibt im Standardbetrieb "..._20S", damit er zu vorhandenen v4-Dateien passt.
+constexpr const char* SENSOR_NO_MEASUREMENT_EVENT =
+    SCD41_LOW_POWER_MODE ? "SENSOR_NO_MEASUREMENT_TIMEOUT" : "SENSOR_NO_MEASUREMENT_20S";
+// Nach so vielen erfolglosen Wiederanmeldungen wird zuerst der I2C-Bus entstoert.
+constexpr uint8_t SENSOR_BUS_RECOVERY_AFTER_FAILURES = 2;
+// Ist der Sensor so lange ununterbrochen ausgefallen, startet die Firmware neu.
+constexpr uint32_t SENSOR_RESTART_AFTER_MS = 2UL * 60UL * 60UL * 1000UL;
+// CSV-Zeilen werden gesammelt und gebuendelt geschrieben (weniger SD-Zugriffe).
+constexpr uint32_t CSV_BATCH_INTERVAL_MS = 30000;
+constexpr uint16_t CSV_BATCH_MAX_LINES = 16;
+// Unterspannungsmodus (Softwareschwellen, nicht gemessen; unter Last sinkt die Spannung).
+constexpr uint16_t LOW_BATTERY_ENTER_MV = 3400;
+constexpr uint16_t LOW_BATTERY_EXIT_MV = 3600;
+constexpr uint8_t LOW_BATTERY_CONFIRM_READINGS = 3;
+constexpr uint32_t POWER_CHECK_INTERVAL_MS = 10000;
+constexpr uint32_t LOW_BATTERY_DISPLAY_TIMEOUT_MS = 30000;
+// GNSS: Positionen mit schlechter HDOP werden verworfen (beim Zeitabgleich grosszuegiger).
+constexpr double GPS_MAX_HDOP = 5.0;
+constexpr double GPS_MAX_HDOP_CLOCK_SYNC = 20.0;
+constexpr uint32_t DIAGNOSTICS_INTERVAL_MS = 10UL * 60UL * 1000UL;
+// Haengt die Hauptschleife so lange, startet der Task-Watchdog das Geraet neu.
+constexpr uint32_t WATCHDOG_TIMEOUT_S = 60;
+// BOOT-Taste: kurz = SD sicher auswerfen, lang = Kammer-Marker umschalten.
+constexpr uint32_t BOOT_LONG_PRESS_MS = 2000;
+
+std::atomic<bool> lowBatteryMode{false};
 
 bool hasConfiguredWifiProfiles() {
     for (size_t index = 0; index < WIFI_ACCESS_POINT_COUNT; ++index) {
@@ -77,6 +119,7 @@ bool touchPressed = false;
 uint16_t touchX = 0;
 uint16_t touchY = 0;
 constexpr uint32_t DISPLAY_IDLE_TIMEOUT_MS = 5UL * 60UL * 1000UL;
+// Dauerhaft ausgefallener Touch: Display bleibt an, weil es sich sonst nicht mehr wecken liesse.
 uint32_t lastDisplayActivityMillis = 0;
 bool displaySleeping = false;
 
@@ -111,32 +154,60 @@ bool readTouchPoint(TouchPoint& point, uint8_t& touchCount) {
     return true;
 }
 
+constexpr uint32_t TOUCH_RETRY_INTERVAL_MS = 30000;
+constexpr uint8_t TOUCH_READ_FAILURES_BEFORE_REINIT = 20;  // ca. 1 s bei 50-ms-Polling
+uint32_t lastTouchInitAttemptMillis = 0;
+
 void serviceTouchInput() {
     static uint32_t lastPollMillis = 0;
     static bool previousPressed = false;
     static bool muxErrorReported = false;
+    static bool readErrorReported = false;
+    static uint8_t consecutiveReadFailures = 0;
     uint32_t now = millis();
-    if (!touchControllerReady || now - lastPollMillis < 50) return;
+
+    // Touch nicht gefunden oder ausgefallen: regelmaessig neu suchen statt dauerhaft tot zu bleiben.
+    if (!touchControllerReady) {
+        if (now - lastTouchInitAttemptMillis < TOUCH_RETRY_INTERVAL_MS) return;
+        lastTouchInitAttemptMillis = now;
+        touchControllerReady = beginTouchController();
+        if (touchControllerReady) {
+            Serial.println("Touch: FT6336U an TCA-Kanal 0 gefunden.");
+            muxErrorReported = false;
+            readErrorReported = false;
+            consecutiveReadFailures = 0;
+        }
+        return;
+    }
+    if (now - lastPollMillis < 50) return;
     lastPollMillis = now;
 
-    if (!selectI2cChannel(TOUCH_I2C_CHANNEL)) {
+    bool channelOk = selectI2cChannel(TOUCH_I2C_CHANNEL);
+    uint8_t touchCount = 0;
+    TouchPoint point = {};
+    bool readOk = channelOk && readTouchPoint(point, touchCount);
+    if (!readOk) {
         touchPressed = false;
-        if (!muxErrorReported) Serial.println("Touch: TCA9548A Kanal 0 nicht erreichbar.");
-        muxErrorReported = true;
         previousPressed = false;
+        // Jede Fehlerart wird nur einmal je Fehlerphase gemeldet (kein Dauerfeuer im Monitor).
+        if (!channelOk && !muxErrorReported) {
+            Serial.println("Touch: TCA9548A Kanal 0 nicht erreichbar.");
+            muxErrorReported = true;
+        } else if (channelOk && !readErrorReported) {
+            Serial.println("Touch: FT6336U-Lesefehler auf Kanal 0.");
+            readErrorReported = true;
+        }
+        if (++consecutiveReadFailures >= TOUCH_READ_FAILURES_BEFORE_REINIT) {
+            touchControllerReady = false;
+            lastTouchInitAttemptMillis = now;
+            Serial.println("Touch: dauerhaft ausgefallen; neue Suche alle 30 s.");
+            if (displaySleeping) wakeDisplay();  // sonst bliebe die Anzeige dunkel
+        }
         return;
     }
     muxErrorReported = false;
-
-    uint8_t touchCount = 0;
-    TouchPoint point = {};
-    if (!readTouchPoint(point, touchCount)) {
-        touchPressed = false;
-        if (!muxErrorReported) Serial.println("Touch: FT6336U-Lesefehler auf Kanal 0.");
-        muxErrorReported = true;
-        previousPressed = false;
-        return;
-    }
+    readErrorReported = false;
+    consecutiveReadFailures = 0;
     touchPressed = touchCount > 0;
     if (touchPressed) {
         touchX = point.x;
@@ -194,10 +265,9 @@ uint8_t sensorErrorCount = 0;
 uint32_t lastSensorRetryMillis = 0;
 uint32_t lastMeasurementMillis = 0;
 bool sensorFailureActive = false;
-constexpr uint8_t SENSOR_EVENT_QUEUE_CAPACITY = 8;
-String sensorEventQueue[SENSOR_EVENT_QUEUE_CAPACITY];
-uint8_t sensorEventQueueHead = 0;
-uint8_t sensorEventQueueCount = 0;
+// Manueller Kammer-Marker (BOOT lang gedrueckt): reiner Zeitstempel-Marker im CSV, kein Sensorzustand.
+enum class ChamberMarker : uint8_t { Unknown, Closed, Open };
+ChamberMarker chamberMarker = ChamberMarker::Unknown;
 bool displayReady = false;
 bool displayHasMeasurement = false;
 uint16_t displayCo2 = 0;
@@ -277,12 +347,32 @@ void serviceGpsWorker() {
     }
 }
 
-bool readGpsPosition(const String& response) {
+// Liefert das Feld mit dem angegebenen Index (0-basiert) aus einer kommagetrennten Zeile.
+String csvField(const String& line, uint8_t index) {
+    int from = 0;
+    for (uint8_t current = 0; current < index; ++current) {
+        int comma = line.indexOf(',', from);
+        if (comma < 0) return "";
+        from = comma + 1;
+    }
+    int end = line.indexOf(',', from);
+    return line.substring(from, end < 0 ? line.length() : end);
+}
+
+bool readGpsPosition(const String& response, double maxHdop) {
     int start = response.indexOf("+CGNSINF:");
     if (start < 0 || !response.endsWith("\r\nOK\r\n")) return false;
     String fields = response.substring(start + 9);
     fields.trim();
     if (!fields.startsWith("1,1,")) return false;
+    // HDOP ist Feld 10 der SIM7080G-Antwort. Fehlt das Feld, wird die Position nicht verworfen.
+    String hdopText = csvField(fields, 10);
+    hdopText.trim();
+    if (!hdopText.isEmpty()) {
+        char* hdopTail = nullptr;
+        double hdop = strtod(hdopText.c_str(), &hdopTail);
+        if (!*hdopTail && isfinite(hdop) && hdop > maxHdop) return false;
+    }
     int utcEnd = fields.indexOf(',', 4);
     int latitudeEnd = fields.indexOf(',', utcEnd + 1);
     int longitudeEnd = fields.indexOf(',', latitudeEnd + 1);
@@ -391,33 +481,8 @@ bool modemCommandOk(const char* command, uint32_t timeoutMs = 1000) {
     return queryModem(command, timeoutMs).endsWith("\r\nOK\r\n");
 }
 
-// Rechnet eine UTC-Uhrzeit ohne mktime()/TZ-Umschaltung in Unix-Sekunden um.
-// Vermeidet, dass andere Tasks (Display, CSV-Zeitstempel) kurzzeitig UTC statt CET sehen.
-// Gregorianischer Algorithmus (days_from_civil); gueltig fuer Jahre >= 1970.
-bool isLeapYear(int year) {
-    return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-}
-
-int daysInMonth(int year, int month) {
-    static const int days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-    return (month == 2 && isLeapYear(year)) ? 29 : days[month - 1];
-}
-
-bool utcToEpoch(int year, int month, int day, int hour, int minute, int second, time_t& epoch) {
-    if (year < 1970 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) ||
-        hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60) return false;
-    int y = month <= 2 ? year - 1 : year;
-    int era = (y >= 0 ? y : y - 399) / 400;
-    int yoe = y - era * 400;
-    int mp = (month + 9) % 12;
-    int doy = (153 * mp + 2) / 5 + day - 1;
-    int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    long long days = static_cast<long long>(era) * 146097 + doe - 719468;
-    epoch = static_cast<time_t>(days * 86400LL + hour * 3600LL + minute * 60LL + second);
-    return true;
-}
-
-bool setTimeFromGnssResponse(const String& response) {
+// Liest die UTC-Zeit aus einer gueltigen +CGNSINF-Antwort (utcToEpoch liegt in TimeUtils.h).
+bool parseGnssUtc(const String& response, time_t& epoch) {
     int start = response.indexOf("+CGNSINF:");
     if (start < 0 || !response.endsWith("\r\nOK\r\n")) return false;
     String fields = response.substring(start + 9);
@@ -436,11 +501,20 @@ bool setTimeFromGnssResponse(const String& response) {
                &hour, &minute, &second) != 6 || year < 2025 || year >= 2070 ||
         month < 1 || month > 12 || day < 1 || day > 31 ||
         hour > 23 || minute > 59 || second > 59) return false;
+    return utcToEpoch(year, month, day, hour, minute, second, epoch);
+}
+
+bool setTimeFromGnssResponse(const String& response) {
     time_t epoch = 0;
-    if (!utcToEpoch(year, month, day, hour, minute, second, epoch)) return false;
+    if (!parseGnssUtc(response, epoch)) return false;
     struct timeval clockValue = { .tv_sec = epoch, .tv_usec = 0 };
     return settimeofday(&clockValue, nullptr) == 0;
 }
+
+// Zeitdrift der Systemuhr gegenueber GNSS: wird im GPS-Task gemessen, aber nur in loop() ins CSV geschrieben.
+// Die Uhr wird dabei nie veraendert. Genauigkeit etwa +/- 2 s (Abfragelatenz, ganze Sekunden).
+std::atomic<bool> gnssDriftPending{false};
+std::atomic<long> gnssDriftSeconds{0};
 
 bool syncGnssOnRunningModem(bool& gnssStopped, bool updateClock = true) {
     gnssStopped = false;
@@ -471,7 +545,14 @@ bool syncGnssOnRunningModem(bool& gnssStopped, bool updateClock = true) {
         while (millis() - started < GNSS_SYNC_TIMEOUT_MS) {
             uint32_t remaining = GNSS_SYNC_TIMEOUT_MS - (millis() - started);
             String response = queryModem("AT+CGNSINF", min(remaining, uint32_t(1000)));
-            bool positionValid = readGpsPosition(response);
+            bool positionValid = readGpsPosition(response, updateClock ? GPS_MAX_HDOP_CLOCK_SYNC : GPS_MAX_HDOP);
+            if (positionValid && !updateClock && trustedClock) {
+                time_t gnssEpoch = 0;
+                if (parseGnssUtc(response, gnssEpoch)) {
+                    gnssDriftSeconds.store(static_cast<long>(time(nullptr) - gnssEpoch));
+                    gnssDriftPending.store(true);
+                }
+            }
             if (positionValid && (!updateClock || setTimeFromGnssResponse(response))) {
                 synced = true;
                 break;
@@ -623,6 +704,10 @@ bool syncTimeFromModem(bool positionOnly = false) {
 }
 
 void runGpsPositionSearch(bool initialSearch) {
+    if (lowBatteryMode.load()) {
+        Serial.println("GPS: Positionssuche im Unterspannungsmodus uebersprungen.");
+        return;
+    }
     gpsSearching.store(true);
     Serial.println(initialSearch ? "GPS: erste Positionssuche im Hintergrund gestartet." :
                                    "GPS: stuendliche Positionssuche gestartet.");
@@ -760,9 +845,63 @@ bool mountSDCard(bool doPowerCycle) {
 }
 
 // -----------------------------------------------------------------
-// HILFSFUNKTION: Schreibt eine Zeile auf SD und fängt gezogene Karte sofort ab
+// CSV-WARTESCHLANGE: Messzeilen und Ereignisse werden gesammelt (bevorzugt im PSRAM)
+// und gebuendelt auf die SD geschrieben. Fehlt die Karte oder wird sie ausgeworfen,
+// bleiben die Zeilen erhalten und werden nach dem Wiedereinstecken nachgeschrieben.
+// Bei vollem Puffer wird die aelteste Zeile verworfen und spaeter als Ereignis gemeldet.
 // -----------------------------------------------------------------
-String writeLineToSD(const String& csvLine) {
+constexpr size_t CSV_LINE_BYTES = 224;
+constexpr uint16_t CSV_QUEUE_CAPACITY_PSRAM = 1024;
+constexpr uint16_t CSV_QUEUE_CAPACITY_HEAP = 48;
+constexpr uint16_t CSV_MAX_LINES_PER_FLUSH = 64;
+char* csvQueueStorage = nullptr;
+uint16_t csvQueueCapacity = 0;
+uint16_t csvQueueHead = 0;
+uint16_t csvQueueCount = 0;
+uint32_t csvQueueDropped = 0;
+uint32_t lastCsvFlushMillis = 0;
+
+void initCsvQueue() {
+    if (psramFound()) {
+        csvQueueStorage = static_cast<char*>(ps_malloc(CSV_LINE_BYTES * CSV_QUEUE_CAPACITY_PSRAM));
+        if (csvQueueStorage) csvQueueCapacity = CSV_QUEUE_CAPACITY_PSRAM;
+    }
+    if (!csvQueueStorage) {
+        csvQueueStorage = static_cast<char*>(malloc(CSV_LINE_BYTES * CSV_QUEUE_CAPACITY_HEAP));
+        if (csvQueueStorage) csvQueueCapacity = CSV_QUEUE_CAPACITY_HEAP;
+    }
+    Serial.printf("CSV: Puffer fuer %u Zeilen %s.\n", static_cast<unsigned>(csvQueueCapacity),
+                  csvQueueCapacity == CSV_QUEUE_CAPACITY_PSRAM ? "im PSRAM angelegt" :
+                  csvQueueCapacity ? "im internen RAM angelegt (kein PSRAM)" : "NICHT verfuegbar");
+}
+
+char* csvQueueSlot(uint16_t offset) {
+    return csvQueueStorage + static_cast<size_t>((csvQueueHead + offset) % csvQueueCapacity) * CSV_LINE_BYTES;
+}
+
+bool pushCsvLine(const String& line) {
+    if (!csvQueueCapacity || line.length() >= CSV_LINE_BYTES) {
+        Serial.println("CSV: Zeile konnte nicht gepuffert werden; verworfen.");
+        return false;
+    }
+    if (csvQueueCount == csvQueueCapacity) {
+        csvQueueHead = (csvQueueHead + 1) % csvQueueCapacity;
+        --csvQueueCount;
+        ++csvQueueDropped;
+    }
+    memcpy(csvQueueSlot(csvQueueCount), line.c_str(), line.length() + 1);
+    ++csvQueueCount;
+    return true;
+}
+
+// -----------------------------------------------------------------
+// HILFSFUNKTION: Schreibt wartende Zeilen auf SD und faengt gezogene Karte sofort ab.
+// Gibt einen Statustext zurueck (leer, wenn nichts wartet). Zeilen werden erst nach
+// erfolgreichem flush() aus dem Puffer entfernt; nach einem Schreibfehler koennen
+// einzelne Zeilen deshalb doppelt in der Datei stehen, aber keine gehen verloren.
+// -----------------------------------------------------------------
+String writePendingToSD(uint16_t maxLines) {
+    if (!csvQueueCount) return "";
     if (!pmuReady) return "SD gesperrt (PMU nicht bereit)";
     // 1. Wurde die BOOT-Taste zum sicheren Auswerfen gedrückt?
     if (sdEjectPaused) {
@@ -799,10 +938,28 @@ String writeLineToSD(const String& csvLine) {
         return "SD ENTFERNT (Warte auf Wiedereinstecken...)";
     }
 
-    size_t written = datenDatei.println(csvLine);
+    uint16_t linesWritten = 0;
+    bool lineFailed = false;
+    while (linesWritten < csvQueueCount && linesWritten < maxLines) {
+        const char* line = csvQueueSlot(linesWritten);
+        size_t length = strlen(line);
+        size_t written = datenDatei.println(line);
+        if (written != length + 2) {
+            lineFailed = true;
+            break;
+        }
+        ++linesWritten;
+    }
     datenDatei.flush();
-    bool writeFailed = written != csvLine.length() + 2 || datenDatei.getWriteError();
+    // Schlug nur das abschliessende flush() fehl, ist unklar, was auf der Karte ankam:
+    // dann bleibt alles im Puffer. Nach einem Zeilenfehler gelten die zuvor geprueften Zeilen als geschrieben.
+    bool flushFailed = !lineFailed && datenDatei.getWriteError();
+    if (flushFailed) linesWritten = 0;
+    bool writeFailed = lineFailed || flushFailed;
     datenDatei.close();
+
+    csvQueueHead = (csvQueueHead + linesWritten) % csvQueueCapacity;
+    csvQueueCount -= linesWritten;
 
     if (writeFailed) {
         SD_MMC.end();
@@ -814,37 +971,80 @@ String writeLineToSD(const String& csvLine) {
     return justReconnected ? "SD WIEDERVERBUNDEN & OK!" : "SD OK";
 }
 
-void queueSensorEvent(const char* event) {
-    if (sensorEventQueueCount == SENSOR_EVENT_QUEUE_CAPACITY) {
-        Serial.println("CSV: Ereigniswarteschlange voll; Sensorereignis verworfen.");
-        return;
+// Schreibt den Puffer, wenn die Sammelzeit abgelaufen ist, der Puffer gross genug ist oder
+// force gesetzt ist. Im Unterspannungsmodus wird sofort geschrieben (Datensicherheit).
+void serviceCsvWriter(bool force = false) {
+    if (!csvQueueCount) return;
+    uint32_t now = millis();
+    uint32_t interval = lowBatteryMode.load() ? 0 : CSV_BATCH_INTERVAL_MS;
+    bool due = force || csvQueueCount >= CSV_BATCH_MAX_LINES || now - lastCsvFlushMillis >= interval;
+    if (!due) return;
+    String status = writePendingToSD(CSV_MAX_LINES_PER_FLUSH);
+    displaySdStatus = status;
+    if (status == "SD OK" || status == "SD WIEDERVERBUNDEN & OK!") {
+        lastCsvFlushMillis = millis();
     }
+}
+
+void queueCsvEvent(const char* event) {
     String csvLine = getTimestamp() + "," + getTimeSourceName() + "," + getTimeQuality() + "," +
                      String(millis() / 1000);
     for (uint8_t separator = 0; separator < 10; ++separator) csvLine += ",";
     csvLine += event;
-    uint8_t index = (sensorEventQueueHead + sensorEventQueueCount) % SENSOR_EVENT_QUEUE_CAPACITY;
-    sensorEventQueue[index] = csvLine;
-    ++sensorEventQueueCount;
+    pushCsvLine(csvLine);
 }
+
+// Meldet verworfene Zeilen, sobald wieder geschrieben werden kann.
+void reportCsvOverflow() {
+    if (!csvQueueDropped || csvQueueCount == csvQueueCapacity) return;
+    char event[56];
+    snprintf(event, sizeof(event), "CSV_BUFFER_OVERFLOW_%lu_LINES_LOST",
+             static_cast<unsigned long>(csvQueueDropped));
+    csvQueueDropped = 0;
+    queueCsvEvent(event);
+}
+
+uint32_t sensorFailureStartMillis = 0;
 
 void markSensorUnavailable(const char* event) {
     sensorReady = false;
     lastSensorRetryMillis = millis();
     if (sensorFailureActive) return;
     sensorFailureActive = true;
-    queueSensorEvent(event);
+    sensorFailureStartMillis = millis();
+    queueCsvEvent(event);
 }
 
-void serviceSensorEventQueue() {
-    if (!sensorEventQueueCount) return;
-    String status = writeLineToSD(sensorEventQueue[sensorEventQueueHead]);
-    displaySdStatus = status;
-    if (status == "SD OK" || status == "SD WIEDERVERBUNDEN & OK!") {
-        sensorEventQueueHead = (sensorEventQueueHead + 1) % SENSOR_EVENT_QUEUE_CAPACITY;
-        --sensorEventQueueCount;
+// I2C-Bus-Entstoerung fuer Wire1: Haelt ein Teilnehmer SDA dauerhaft auf Low (z. B. nach einem
+// abgebrochenen Transfer), werden bis zu neun SCL-Takte ausgegeben und danach ein STOP erzeugt.
+// Anschliessend wird Wire1 neu gestartet. Liefert true, wenn beide Leitungen danach High sind.
+// Hinweis: Das setzt Pull-ups auf dem Bus voraus (am Breakout-Board vorhanden angenommen).
+bool recoverI2cBus() {
+    Wire1.end();
+    pinMode(SENSOR_SDA_PIN, INPUT_PULLUP);
+    pinMode(SENSOR_SCL_PIN, OUTPUT_OPEN_DRAIN);
+    digitalWrite(SENSOR_SCL_PIN, HIGH);
+    delayMicroseconds(10);
+    for (uint8_t pulse = 0; pulse < 9 && digitalRead(SENSOR_SDA_PIN) == LOW; ++pulse) {
+        digitalWrite(SENSOR_SCL_PIN, LOW);
+        delayMicroseconds(10);
+        digitalWrite(SENSOR_SCL_PIN, HIGH);
+        delayMicroseconds(10);
     }
+    // STOP-Bedingung: SDA von Low nach High, waehrend SCL High ist.
+    pinMode(SENSOR_SDA_PIN, OUTPUT_OPEN_DRAIN);
+    digitalWrite(SENSOR_SDA_PIN, LOW);
+    delayMicroseconds(10);
+    digitalWrite(SENSOR_SCL_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(SENSOR_SDA_PIN, HIGH);
+    delayMicroseconds(10);
+    bool released = digitalRead(SENSOR_SDA_PIN) == HIGH && digitalRead(SENSOR_SCL_PIN) == HIGH;
+    Wire1.begin(SENSOR_SDA_PIN, SENSOR_SCL_PIN, 100000);
+    return released;
 }
+
+uint8_t sensorRetriesSinceMeasurement = 0;
 
 bool startSensor() {
     lastSensorRetryMillis = millis();
@@ -858,7 +1058,17 @@ bool startSensor() {
     }
     scd4x.stopPeriodicMeasurement();
     delay(500);
-    uint16_t error = scd4x.startPeriodicMeasurement();
+    // Selbstkalibrierung bei jedem Start setzen (nur im RAM des Sensors, kein EEPROM-Verschleiss);
+    // der Sensor laedt beim Einschalten sonst den Werkszustand "an".
+    uint16_t ascError = scd4x.setAutomaticSelfCalibration(SCD41_AUTO_SELF_CALIBRATION ? 1 : 0);
+    uint16_t ascState = 0xFFFF;
+    if (ascError == 0 && scd4x.getAutomaticSelfCalibration(ascState) == 0) {
+        Serial.printf("SCD41: Selbstkalibrierung %s.\n", ascState ? "an" : "aus");
+    } else {
+        Serial.printf("SCD41: Selbstkalibrierung nicht bestaetigt (Fehler %u).\n", ascError);
+    }
+    uint16_t error = SCD41_LOW_POWER_MODE ? scd4x.startLowPowerPeriodicMeasurement()
+                                          : scd4x.startPeriodicMeasurement();
     sensorReady = error == 0;
     sensorErrorCount = 0;
     lastMeasurementMillis = millis();
@@ -868,9 +1078,10 @@ bool startSensor() {
     } else {
         if (sensorFailureActive) {
             sensorFailureActive = false;
-            queueSensorEvent("SENSOR_RECOVERED");
+            queueCsvEvent("SENSOR_RECOVERED");
         }
-        Serial.println("SCD41 bereit; warte auf Messwerte.");
+        Serial.printf("SCD41 bereit (%s); warte auf Messwerte.\n",
+                      SCD41_LOW_POWER_MODE ? "Low-Power, 30 s" : "5 s");
     }
     return sensorReady;
 }
@@ -886,21 +1097,23 @@ void reportSensorError(uint16_t error) {
     }
 }
 
-String displayLinePreviousText[12];
-uint16_t displayLinePreviousColor[12] = {};
-bool displayLineCached[12] = {};
+constexpr uint8_t DISPLAY_LINE_COUNT = 13;
+String displayLinePreviousText[DISPLAY_LINE_COUNT];
+uint16_t displayLinePreviousColor[DISPLAY_LINE_COUNT] = {};
+bool displayLineCached[DISPLAY_LINE_COUNT] = {};
 
 // Vergisst den Zeilen-Cache, damit nach einem Neuzeichnen des ganzen Bildschirms alle Zeilen wieder erscheinen.
 void resetDisplayLineCache() {
-    for (uint8_t row = 0; row < 12; ++row) displayLineCached[row] = false;
+    for (uint8_t row = 0; row < DISPLAY_LINE_COUNT; ++row) displayLineCached[row] = false;
 }
 
 void drawDisplayLine(uint8_t row, const String& text, uint16_t color) {
-    const int16_t positions[] = {8, 306, 58, 88, 130, 172, 224, 246, 306, 30, 266, 282};
-    const int16_t leftEdges[] = {408, 270, 12, 100, 100, 100, 12, 12, 12, 408, 12, 12};
-    const int16_t widths[] = {60, 198, 228, 140, 140, 140, 228, 228, 252, 60, 228, 228};
-    const uint8_t sizes[] = {2, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1};
-    if (row >= 12 || (displayLineCached[row] && displayLinePreviousText[row] == text &&
+    // Zeile 12 (Kammer-Marker) steht rechts neben dem Titel.
+    const int16_t positions[] = {8, 306, 58, 88, 130, 172, 224, 246, 306, 30, 266, 282, 14};
+    const int16_t leftEdges[] = {408, 270, 12, 100, 100, 100, 12, 12, 12, 408, 12, 12, 252};
+    const int16_t widths[] = {60, 198, 228, 140, 140, 140, 228, 228, 252, 60, 228, 228, 150};
+    const uint8_t sizes[] = {2, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1};
+    if (row >= DISPLAY_LINE_COUNT || (displayLineCached[row] && displayLinePreviousText[row] == text &&
                       displayLinePreviousColor[row] == color)) return;
     uint16_t characters = widths[row] / (6 * sizes[row]);
     String visibleText = text.substring(0, characters);
@@ -979,7 +1192,7 @@ void drawHistoryCharts(uint32_t now) {
                 (HISTORY_WINDOW_MS - age) * (plotWidth - 3ULL) / HISTORY_WINDOW_MS);
             int16_t pointY = plotTop + plotHeight - 2 - static_cast<int16_t>(
                 (sample.values[metric] - minimum) / (maximum - minimum) * (plotHeight - 3));
-            if (hasPrevious && sample.timestamp - previousTimestamp <= 15000) {
+            if (hasPrevious && sample.timestamp - previousTimestamp <= CHART_LINE_GAP_MS) {
                 display.drawLine(previousX, previousY, pointX, pointY, colors[metric]);
             } else {
                 display.drawPixel(pointX, pointY, colors[metric]);
@@ -1017,7 +1230,7 @@ void updateDisplay(bool force = false) {
     drawDisplayLine(1, clockStatus, display.color565(160, 160, 160));
 
     bool fresh = displayHasMeasurement && sensorReady && sensorErrorCount == 0 &&
-                 now - displayMeasurementMillis < 20000;
+                 now - displayMeasurementMillis < SENSOR_NO_MEASUREMENT_TIMEOUT_MS;
     String sensorStatus = !sensorReady ? "Sensor: Wiederanmeldung" :
                           sensorErrorCount > 0 ? "Sensor: Kommunikationsfehler" :
                           !displayHasMeasurement ? "Sensor: Warte auf Messwerte" :
@@ -1038,6 +1251,7 @@ void updateDisplay(bool force = false) {
                 String("Akku: ") + String(millivolts / 1000.0f, 2) + " V  " +
                 (estimated ? "~" : "") + String(percent) + "%" : "Akku: Spannung ungueltig";
             if (PMU.isCharging()) battery += "  laedt";
+            if (lowBatteryMode.load()) battery += "  SPARMODUS";
             drawDisplayLine(6, battery, WHITE);
         } else {
             drawDisplayLine(6, "Akku: nicht erkannt", YELLOW);
@@ -1059,8 +1273,13 @@ void updateDisplay(bool force = false) {
                            "SD: Bereit; warte auf erste Messung" : "SD: Aufzeichnung aktiv") :
                        displaySdStatus.startsWith("SD Schreibfehler") ?
                            "SD: Schreibfehler; erneuter Versuch folgt" :
+                       csvQueueCount ? String("SD: Nicht bereit; ") + String(csvQueueCount) + " Zeilen im Puffer" :
                            "SD: Nicht bereit; Karte/Datei pruefen";
     drawDisplayLine(8, sdSummary, sdReady && !ejectActive ? GREEN : YELLOW);
+    drawDisplayLine(12, chamberMarker == ChamberMarker::Closed ? "Marker: Kammer ZU" :
+                        chamberMarker == ChamberMarker::Open ? "Marker: Kammer AUF" :
+                        "Marker: Kammer unbekannt",
+                    chamberMarker == ChamberMarker::Closed ? CYAN : display.color565(160, 160, 160));
     drawDisplayLine(10, gpsPositionValid ? String("GPS: ") + String(gpsLatitude, 5) +
                     ", " + String(gpsLongitude, 5) : "GPS: kein gueltiger Fix",
                     gpsPositionValid ? WHITE : YELLOW);
@@ -1145,16 +1364,23 @@ void wakeDisplay() {
 }
 
 void sleepDisplayIfIdle(uint32_t now) {
-    if (!displayReady || displayBootLogActive || displaySleeping ||
-        now - lastDisplayActivityMillis < DISPLAY_IDLE_TIMEOUT_MS) return;
+    // Ohne funktionierenden Touch laesst sich ein schlafendes Display nicht wecken: dann wach lassen.
+    uint32_t timeout = lowBatteryMode.load() ? LOW_BATTERY_DISPLAY_TIMEOUT_MS : DISPLAY_IDLE_TIMEOUT_MS;
+    if (!displayReady || displayBootLogActive || displaySleeping || !touchControllerReady ||
+        now - lastDisplayActivityMillis < timeout) return;
     display.displayOff();
     digitalWrite(DISPLAY_BL_PIN, LOW);
     displaySleeping = true;
-    Serial.println("Display nach 5 Minuten ohne Touch in Sleep versetzt.");
+    Serial.printf("Display nach %lu s ohne Touch in Sleep versetzt.\n",
+                  static_cast<unsigned long>(timeout / 1000));
 }
 
 void setup() {
+    setCpuFrequencyMhz(CPU_FREQUENCY_MHZ);
     Serial.begin(115200);
+    // Hinweis: Der Arduino-Core (HWCDC) blockiert bei getrenntem USB nicht (er leert den Puffer sofort),
+    // ein setTxTimeoutMs(0) ist daher nicht noetig und wuerde bei verbundenem Rechner Zeilen kuerzen.
+    initCsvQueue();
 
     // WICHTIG: Unterdrückt die endlosen roten 0x107-Treiberfehler im Monitor,
     // wenn die SD-Karte im Betrieb gezogen wird!
@@ -1351,8 +1577,9 @@ void setup() {
     Wire1.begin(SENSOR_SDA_PIN, SENSOR_SCL_PIN, 100000);
 
     touchControllerReady = beginTouchController();
+    lastTouchInitAttemptMillis = millis();
     Serial.println(touchControllerReady ? "FT6336U Touchcontroller an TCA-Kanal 0 bereit." :
-                                          "FT6336U an TCA-Kanal 0 nicht gefunden.");
+                                          "FT6336U an TCA-Kanal 0 nicht gefunden; neue Suche alle 30 s, Display bleibt solange an.");
     if (selectI2cChannel(TOUCH_I2C_CHANNEL)) {
         Serial.println("TCA9548A bereit; Touch an Kanal 0, SCD41 an Kanal 1.");
     } else {
@@ -1371,47 +1598,165 @@ void setup() {
     startXtraUpdater(WIFI_ACCESS_POINTS, WIFI_ACCESS_POINT_COUNT,
                      LOCAL_TIMEZONE, WIFI_CONNECT_TIMEOUT_MS);
     startGpsWorker();
+
+    // Task-Watchdog erst nach dem langen, blockierenden Start einschalten. 60 s Frist, weil
+    // SD-Mount und Display-Neuaufbau in loop() mehrere Sekunden dauern koennen.
+    esp_task_wdt_init(WATCHDOG_TIMEOUT_S, true);
+    esp_task_wdt_add(nullptr);
 }
 
-void loop() {
-    if (consumeXtraNtpSync()) {
-        timeSource = TimeSource::Ntp;
-        rtcTimeValid = true;
-        Serial.println("Hintergrund: Uhrzeit ueber WLAN/NTP synchronisiert.");
+// Schreibt den CSV-Puffer vollstaendig (mit begrenzten Versuchen), z. B. vor Auswerfen oder Neustart.
+void flushCsvBlocking() {
+    for (uint8_t attempt = 0; attempt < 16 && csvQueueCount && sdReady; ++attempt) {
+        writePendingToSD(CSV_MAX_LINES_PER_FLUSH);
     }
-    serviceGpsWorker();
-    static bool lastButtonReading = HIGH;
-    static bool stableButtonState = HIGH;
-    static uint32_t buttonChangeMillis = 0;
-    static uint32_t lastSensorPollMillis = 0;
-    bool buttonReading = digitalRead(BOOT_BUTTON_PIN);
-    uint32_t now = millis();
-    if (buttonReading != lastButtonReading) {
-        buttonChangeMillis = now;
-        lastButtonReading = buttonReading;
+}
+
+// Unterspannungsmodus: schaltet bei laenger niedriger Akkuspannung (ohne USB) Display-Dauer,
+// GPS-Suche und CSV-Sammelzeit auf Sparbetrieb. Mit Hysterese, damit er nicht flattert.
+void servicePowerState(uint32_t now) {
+    static uint32_t lastCheckMillis = 0;
+    static uint8_t lowReadings = 0;
+    if (!pmuReady || now - lastCheckMillis < POWER_CHECK_INTERVAL_MS) return;
+    lastCheckMillis = now;
+    if (!PMU.isBatteryConnect()) return;
+    uint16_t millivolts = PMU.getBattVoltage();
+    bool usbPresent = PMU.isVbusIn();
+    if (millivolts <= 2500) return;  // ungueltiger Messwert
+    if (!lowBatteryMode.load()) {
+        lowReadings = (!usbPresent && millivolts < LOW_BATTERY_ENTER_MV) ? lowReadings + 1 : 0;
+        if (lowReadings >= LOW_BATTERY_CONFIRM_READINGS) {
+            lowBatteryMode.store(true);
+            lowReadings = 0;
+            char event[48];
+            snprintf(event, sizeof(event), "LOW_BATTERY_MODE_ON_%umV", static_cast<unsigned>(millivolts));
+            queueCsvEvent(event);
+            Serial.printf("Energie: Unterspannungsmodus an (%u mV).\n", static_cast<unsigned>(millivolts));
+        }
+    } else if (usbPresent || millivolts >= LOW_BATTERY_EXIT_MV) {
+        lowBatteryMode.store(false);
+        char event[48];
+        snprintf(event, sizeof(event), "LOW_BATTERY_MODE_OFF_%umV", static_cast<unsigned>(millivolts));
+        queueCsvEvent(event);
+        Serial.printf("Energie: Unterspannungsmodus aus (%u mV).\n", static_cast<unsigned>(millivolts));
     }
-    if (now - buttonChangeMillis >= 50 && buttonReading != stableButtonState) {
-        stableButtonState = buttonReading;
-        if (stableButtonState == LOW) {
+}
+
+// Seltene Diagnoseausgabe (nur seriell): Heap, PSRAM, Puffer und Stack-Reserven der Tasks.
+void serviceDiagnostics(uint32_t now) {
+    static uint32_t lastDiagnosticsMillis = 0;
+    static bool lowHeapReported = false;
+    if (now - lastDiagnosticsMillis < DIAGNOSTICS_INTERVAL_MS) return;
+    lastDiagnosticsMillis = now;
+    uint32_t minFreeHeap = ESP.getMinFreeHeap();
+    Serial.printf("Diagnose: Heap frei %u B (Minimum %u B), PSRAM frei %u B, CSV-Puffer %u Zeilen, "
+                  "Stack-Reserve loop %u B, gps-Task %u B\n",
+                  static_cast<unsigned>(ESP.getFreeHeap()), static_cast<unsigned>(minFreeHeap),
+                  static_cast<unsigned>(ESP.getFreePsram()), static_cast<unsigned>(csvQueueCount),
+                  static_cast<unsigned>(uxTaskGetStackHighWaterMark(nullptr)),
+                  gpsWorkerTask ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(gpsWorkerTask)) : 0U);
+    if (minFreeHeap < 30000 && !lowHeapReported) {
+        lowHeapReported = true;
+        char event[40];
+        snprintf(event, sizeof(event), "LOW_HEAP_MIN_%uB", static_cast<unsigned>(minFreeHeap));
+        queueCsvEvent(event);
+    }
+}
+
+// BOOT-Taste: kurz (< 2 s) = SD sicher auswerfen (beim Loslassen), lang (>= 2 s) = Kammer-Marker umschalten.
+void serviceBootButton(uint32_t now) {
+    static bool lastReading = HIGH;
+    static bool stableState = HIGH;
+    static uint32_t changeMillis = 0;
+    static uint32_t pressStartMillis = 0;
+    static bool longPressHandled = false;
+    bool reading = digitalRead(BOOT_BUTTON_PIN);
+    if (reading != lastReading) {
+        changeMillis = now;
+        lastReading = reading;
+    }
+    if (now - changeMillis >= 50 && reading != stableState) {
+        stableState = reading;
+        if (stableState == LOW) {
+            pressStartMillis = now;
+            longPressHandled = false;
+        } else if (!longPressHandled) {
+            // Gepufferte Zeilen zuerst schreiben, damit beim Entnehmen nichts im RAM zurueckbleibt.
+            flushCsvBlocking();
             SD_MMC.end();
             sdReady = false;
             sdEjectStartMillis = now;
             sdEjectPaused = true;
-            Serial.println("SD ausgeworfen. 20s Zeit zum Entfernen/Wechseln.");
+            Serial.printf("SD ausgeworfen (%u Zeilen noch gepuffert). 20s Zeit zum Entfernen/Wechseln.\n",
+                          static_cast<unsigned>(csvQueueCount));
         }
     }
+    if (stableState == LOW && !longPressHandled && now - pressStartMillis >= BOOT_LONG_PRESS_MS) {
+        longPressHandled = true;
+        chamberMarker = chamberMarker == ChamberMarker::Closed ? ChamberMarker::Open : ChamberMarker::Closed;
+        queueCsvEvent(chamberMarker == ChamberMarker::Closed ? "CHAMBER_CLOSED" : "CHAMBER_OPEN");
+        Serial.println(chamberMarker == ChamberMarker::Closed ? "Marker: Kammer ZU im CSV vermerkt." :
+                                                                 "Marker: Kammer AUF im CSV vermerkt.");
+        lastDisplayActivityMillis = now;
+    }
+}
+
+void loop() {
+    esp_task_wdt_reset();
+    if (consumeXtraNtpSync()) {
+        char event[48];
+        snprintf(event, sizeof(event), "TIME_SYNC_NTP_FROM_%s", getTimeSourceName());
+        timeSource = TimeSource::Ntp;
+        rtcTimeValid = true;
+        queueCsvEvent(event);  // Zeitstempel dieser Zeile gehoert schon zur neuen Uhrzeit
+        Serial.println("Hintergrund: Uhrzeit ueber WLAN/NTP synchronisiert.");
+    }
+    serviceGpsWorker();
+    if (gnssDriftPending.exchange(false)) {
+        char event[48];
+        snprintf(event, sizeof(event), "GNSS_TIME_DRIFT_%+ldS", gnssDriftSeconds.load());
+        queueCsvEvent(event);
+        Serial.printf("Zeit: Abweichung der Systemuhr gegenueber GNSS %+ld s (Uhr unveraendert).\n",
+                      gnssDriftSeconds.load());
+    }
+    static uint32_t lastSensorPollMillis = 0;
+    uint32_t now = millis();
+    serviceBootButton(now);
     updateDisplay();
     serviceTouchInput();
     sleepDisplayIfIdle(millis());
-    delay(10);
-    serviceSensorEventQueue();
+    servicePowerState(now);
+    serviceDiagnostics(now);
+    reportCsvOverflow();
+    delay(20);
+    serviceCsvWriter();
+
+    // Dauerhafter Sensorausfall: nach SENSOR_RESTART_AFTER_MS einmal sauber neu starten (geplanter Neustart).
+    if (sensorFailureActive && now - sensorFailureStartMillis >= SENSOR_RESTART_AFTER_MS) {
+        queueCsvEvent("RESTART_AFTER_SENSOR_OUTAGE");
+        flushCsvBlocking();
+        Serial.println("SCD41: Ausfall seit ueber 2 Stunden; Neustart.");
+        delay(200);
+        ESP.restart();
+    }
     if (!sensorReady) {
-        if (now - lastSensorRetryMillis >= 30000) startSensor();
+        if (now - lastSensorRetryMillis >= 30000) {
+            if (sensorRetriesSinceMeasurement >= SENSOR_BUS_RECOVERY_AFTER_FAILURES) {
+                bool released = recoverI2cBus();
+                queueCsvEvent(released ? "I2C_BUS_RECOVERY_OK" : "I2C_BUS_RECOVERY_BUS_STILL_LOW");
+                Serial.println(released ? "I2C: Bus entstoert, SDA/SCL High." :
+                                          "I2C: Bus entstoert, aber SDA/SCL bleiben Low (Hardware pruefen).");
+                sensorRetriesSinceMeasurement = 0;
+            }
+            ++sensorRetriesSinceMeasurement;
+            startSensor();
+        }
         return;
     }
-    if (now - lastMeasurementMillis >= 20000) {
-        Serial.println("SCD41: seit 20s kein gueltiger Messwert; Wiederanmeldung folgt.");
-        markSensorUnavailable("SENSOR_NO_MEASUREMENT_20S");
+    if (now - lastMeasurementMillis >= SENSOR_NO_MEASUREMENT_TIMEOUT_MS) {
+        Serial.printf("SCD41: seit %lu s kein gueltiger Messwert; Wiederanmeldung folgt.\n",
+                      static_cast<unsigned long>(SENSOR_NO_MEASUREMENT_TIMEOUT_MS / 1000));
+        markSensorUnavailable(SENSOR_NO_MEASUREMENT_EVENT);
         return;
     }
     if (now - lastSensorPollMillis < 1000) return;
@@ -1442,6 +1787,7 @@ void loop() {
 
         if (error == 0 && co2 != 0) {
             sensorErrorCount = 0;
+            sensorRetriesSinceMeasurement = 0;
             lastMeasurementMillis = millis();
             displayCo2 = co2;
             displayTemperature = temperature;
@@ -1504,10 +1850,10 @@ void loop() {
                              String(usbMillivolts) + "," +
                              String(batteryCharging) + ",Measurement";
 
-            String sdStatus = writeLineToSD(csvLine);
-            displaySdStatus = sdStatus;
+            pushCsvLine(csvLine);
+            serviceCsvWriter();
             Serial.print("\t-> ");
-            Serial.println(sdStatus);
+            Serial.println(String(csvQueueCount) + " Zeile(n) im SD-Puffer; " + displaySdStatus);
         }
     }
 }
